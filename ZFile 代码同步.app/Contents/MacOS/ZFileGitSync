@@ -1,0 +1,30 @@
+#!/bin/bash
+
+contents_dir="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)" || exit 1
+# Mac 与 Windows 固定使用应用旁的根目录源码，整个文件夹移动后仍能找到同一份程序。
+tool_dir="$(CDPATH= cd -- "$contents_dir/../.." && pwd -P)" || exit 1
+
+if [[ ! -f "$tool_dir/sync_app.py" ]]; then
+    /usr/bin/osascript <<'APPLESCRIPT'
+display alert "ZFile 代码同步无法启动" message "未找到工具文件。请保留完整的程序文件夹后重新打开。" as critical
+APPLESCRIPT
+    exit 1
+fi
+
+# Finder 不读取终端的启动配置，补上常见 Git／Python 安装目录。
+export PATH="/opt/homebrew/bin:/usr/local/bin:${PATH}"
+bundled_python="${HOME}/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/bin/python3.12"
+for interpreter in "$bundled_python" "${HOME}/.local/bin/python3.12" \
+    python3 /opt/homebrew/bin/python3 /usr/local/bin/python3 \
+    /Library/Frameworks/Python.framework/Versions/Current/bin/python3; do
+    if "$interpreter" -B -c 'import sys, tkinter; sys.exit(sys.version_info < (3, 9) or tkinter.TkVersion < 8.6)' </dev/null >/dev/null 2>&1; then
+        cd -- "$tool_dir" || exit 1
+        # 同一进程直接接替启动器；窗口退出后没有守护进程或等待中的终端。
+        exec "$interpreter" -B "$tool_dir/sync_app.py" </dev/null >/dev/null 2>&1
+    fi
+done
+
+/usr/bin/osascript <<'APPLESCRIPT'
+display alert "ZFile 代码同步无法启动" message "未找到带 Tk 8.6 或更新版本的 Python。请安装包含 Tcl/Tk 的 Python 3.9 或更高版本后重试。" as critical
+APPLESCRIPT
+exit 1
