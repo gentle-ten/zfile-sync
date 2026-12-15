@@ -18,7 +18,7 @@ MAC_FILES = (
     f"{APP_NAME}/Contents/MacOS/ZFileGitSync",
     f"{APP_NAME}/Contents/Resources/app-icon.icns",
 )
-ASSET_FILES = ("assets/app-icon.png",)
+ASSET_FILES = ("assets/app-icon.png", "assets/app-icon-launch.png")
 WINDOWS_FILES = ("ZFile 代码同步.exe", "Start Git Sync.cmd")
 
 

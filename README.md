@@ -17,7 +17,7 @@ Mac 与 Windows 共用的多项目 Git 同步工具。通过共同可访问的 Z
 
 Windows 入口适用于 x64（64 位）系统。日常双击 `ZFile 代码同步.exe`，不打开命令窗口，可为它创建桌面快捷方式；继续使用电脑上已有的 Python 和 Git。请保持 EXE、`assets` 和全部 `.py` 文件在同一文件夹，不单独复制 EXE 或 `.app`；`Start Git Sync.cmd` 只在启动异常时用于查看诊断信息。
 
-Mac 的应用和运行中的 Dock 均使用蓝色同步图标。关闭窗口、按 `⌘Q` 或从 Dock 退出，都会先停止当前同步及 Git 子进程，再退出应用。本机的 `Start Git Sync.command` 已改为指向同一个 `.app` 的 Finder 快捷方式，双击这两个入口均不打开终端；原脚本保留为 `Start Git Sync.sh`，供命令行备用。
+Mac 应用图标在启动前使用浅薰衣草底色；运行中的窗口与 Dock 使用紫色图标（Windows 任务栏同样使用紫色）。关闭窗口、按 `⌘Q` 或从 Dock 退出，都会先停止当前同步及 Git 子进程，再退出应用。本机的 `Start Git Sync.command` 已改为指向同一个 `.app` 的 Finder 快捷方式，双击这两个入口均不打开终端；原脚本保留为 `Start Git Sync.sh`，供命令行备用。
 
 首次使用：**添加项目 → 默认 ZFile 设置 → 核对两端同步名称与分支 → 发送端上传 → 接收端拉取**。上传前先在开发工具中提交 Git。
 
@@ -39,7 +39,8 @@ ZFile 代码同步/
 ├── AGENTS.md                    后续协作与代码修改约定
 ├── CHANGELOG.md                 更新记录
 ├── ZFile 代码同步.app             Mac 无终端启动入口
-├── assets/app-icon.png          共用窗口图标
+├── assets/app-icon.png          运行中的窗口／任务栏图标（紫色）
+├── assets/app-icon-launch.png   启动前图标（浅薰衣草，用于 Mac ICNS 与 Windows EXE）
 ├── Start Git Sync.command       本机 Mac 应用快捷方式
 ├── Start Git Sync.sh            Mac 命令行备用脚本
 ├── ZFile 代码同步.exe             Windows 无命令窗口启动入口

@@ -11,9 +11,9 @@ from tempfile import TemporaryDirectory
 
 
 def icon_resources(png):
-    """将共用 256 像素 PNG 包装为 Windows 图标资源，不改变图像内容。"""
+    """将启动前图标的 256 像素 PNG 包装为 Windows 图标资源，不改变图像内容。"""
     if len(png) < 24 or png[:8] != b"\x89PNG\r\n\x1a\n" or struct.unpack_from(">II", png, 16) != (256, 256):
-        raise ValueError("Windows 图标需要现有的 256×256 PNG。")
+        raise ValueError("Windows 图标需要 256×256 的 PNG（assets/app-icon-launch.png）。")
 
     def resource(kind, identity, data):
         # .res 的类型与名称使用整数标识；每条记录按四字节对齐。
@@ -44,7 +44,7 @@ def main():
         with TemporaryDirectory(prefix="zfile-windows-launch-") as temporary:
             temporary = Path(temporary)
             resources = temporary / "app-icon.res"
-            resources.write_bytes(icon_resources((root / "assets/app-icon.png").read_bytes()))
+            resources.write_bytes(icon_resources((root / "assets/app-icon-launch.png").read_bytes()))
             executable = temporary / "ZFile Git Sync.exe"
             env = os.environ.copy()
             # 编译缓存同样留在本次临时目录，避免修改系统或向用户目录安装开发工具。
