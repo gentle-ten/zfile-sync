@@ -9,5 +9,5 @@ build/
 .env
 .env.*
 *.log
-*.idea
+.idea/
 Start Git Sync.command
