@@ -2,7 +2,6 @@
 
 import sys
 import tkinter as tk
-import webbrowser
 from collections import Counter
 from dataclasses import replace
 from datetime import datetime
@@ -18,34 +17,36 @@ from desktop_settings import AppSettings, Connection, CredentialStore, Project, 
 from desktop_sync import default_project_name, find_repository, inspect_repository
 from desktop_worker import SyncWorker
 from desktop_widgets import (
-    AutoScrollbar, ButtonIcon, CheckItem, PasswordEntry, ProjectList, RoundedPanel,
-    ToggleSwitch, attach_tooltip, button_style, ellipsize, entry_style,
-    vector_icon, wrap_two_lines,
+    ButtonIcon, CheckItem, PasswordEntry, ProjectList, RoundedPanel, ScrollThumb,
+    ToggleSwitch, attach_tooltip, button_style, ellipsize, entry_style, vector_icon,
 )
 
 
-BACKGROUND = "#f6f6fa"
+BACKGROUND = "#fbfafe"
 PANEL = "#ffffff"
 INK = "#211f2e"
 MUTED = "#6e6c7e"
-SIDEBAR = "#eae6f5"
-SIDEBAR_HOVER = "#e0daf0"
-SIDEBAR_LINE = "#d9d2ec"
-SIDEBAR_DIVIDER = "#dcd6ee"
+SIDEBAR = "#f5f2fb"
+SIDEBAR_HOVER = "#ece7f8"
+SIDEBAR_LINE = "#e6e0f3"
+SIDEBAR_DIVIDER = "#e4e0ef"
 SIDEBAR_TEXT = "#211f2e"
-SIDEBAR_MUTED = "#7a7590"
+SIDEBAR_MUTED = "#8b86a0"
 SIDEBAR_ICON = "#8f88a8"
-SEARCH_HINT = "#8b84a1"
-BORDER = "#e7e4f0"
+SEARCH_HINT = "#9a94ad"
+BORDER = "#ece9f3"
+FIELD_FILL = "#fbfafe"
 ACCENT = "#6a5cf5"
 ACCENT_ACTIVE = "#5847e8"
-TINT = "#eeecfd"
-TINT_BORDER = "#e2ddfa"
-TILE_FILL = "#f1effe"
+ACCENT_DEEP = "#4f3fd6"
+TINT = "#eae5f9"
+TINT_BORDER = "#e3ddf7"
 ERROR = "#c0392f"
-SUCCESS = "#189a4a"
-SUCCESS_FILL = "#e6f6ec"
-SUCCESS_BORDER = "#bfe6cd"
+ERROR_FILL = "#fdf0ef"
+ERROR_BORDER = "#f0cbc7"
+SUCCESS = "#12a150"
+SUCCESS_FILL = "#f0faf3"
+SUCCESS_BORDER = "#d9f0e1"
 
 
 class SyncApp:
@@ -62,16 +63,14 @@ class SyncApp:
         self.stopping = False
         self.closing = False
         self.project_logs = {}
-        self.last_sync = {}
-        self.sync_ok = {}
         self.operation_started = None
         self.success_notice = None
         self.success_notice_after = None
         self.title = tk.StringVar(root, "选择项目")
         self.display_title = tk.StringVar(root, "选择项目")
         self.breadcrumb = tk.StringVar(root, "项目管理")
-        self.project_count = tk.StringVar(root, "0")
-        self.last_sync_text = tk.StringVar(root)
+        self.project_heading = tk.StringVar(root, "项目列表 (0)")
+        self.heading_status_text = tk.StringVar(root)
         self.project_query = tk.StringVar(root)
         self.repo_path = tk.StringVar(root)
         self.repo_display = tk.StringVar(root)
@@ -81,12 +80,12 @@ class SyncApp:
         self.sync_display = tk.StringVar(root)
         self.target_path = tk.StringVar(root)
         self.target_display = tk.StringVar(root)
-        self.target_summary = tk.StringVar(root)
-        self.status = tk.StringVar(root, "正在读取项目列表…")
+        self.zfile_value = tk.StringVar(root)
+        self.connection_summary = tk.StringVar(root)
 
         root.title("ZFile 代码同步")
-        root.geometry("1160x800")
-        root.minsize(880, 720)
+        root.geometry("1180x820")
+        root.minsize(900, 720)
         root.configure(background=BACKGROUND)
         self.app_icon = tk.PhotoImage(file=str(Path(__file__).resolve().parent / "assets" / "app-icon.png"))
         # 同时设置运行中的 Dock／任务栏图标，避免 Python 的默认空白图标。
@@ -117,13 +116,13 @@ class SyncApp:
         display_font = next((name for name in ("Avenir Next", "Bahnschrift") if name in families), None)
         if display_font:
             self.title_font.configure(family=display_font)
-        self.title_font.configure(size=26, weight="bold")
+        self.title_font.configure(size=30, weight="bold")
         self.section_font = self.body_font.copy()
-        self.section_font.configure(size=13, weight="bold")
+        self.section_font.configure(size=14, weight="bold")
         self.small_font = self.body_font.copy()
         self.small_font.configure(size=10)
         self.brand_font = self.body_font.copy()
-        self.brand_font.configure(size=15, weight="bold")
+        self.brand_font.configure(size=16, weight="bold")
         self.nav_font = self.body_font.copy()
         self.nav_font.configure(weight="bold")
         self.mono_font = font.Font(
@@ -138,55 +137,42 @@ class SyncApp:
         style.configure("TLabel", background=BACKGROUND, foreground=INK)
         style.configure("PageTitle.TLabel", background=BACKGROUND, font=self.title_font)
         style.configure("Side.TLabel", background=SIDEBAR, foreground=SIDEBAR_TEXT)
-        style.configure("SideCaption.TLabel", background=SIDEBAR, foreground=SIDEBAR_MUTED, font=self.small_font)
+        style.configure("SideCaption.TLabel", background=SIDEBAR, foreground=SIDEBAR_MUTED)
         style.configure("Panel.TLabel", background=PANEL)
         style.configure("Card.TLabel", background=PANEL)
+        style.configure("Field.TLabel", background=FIELD_FILL, foreground=INK)
         style.configure("CardCaption.TLabel", background=PANEL, foreground=MUTED)
         style.configure("Caption.TLabel", background=PANEL, foreground=MUTED)
         style.configure("Section.TLabel", background=PANEL, font=self.section_font)
         style.configure("Failure.TLabel", foreground=ERROR)
-        for name, trough, thumb, active in (
-            ("Slim.Vertical.TScrollbar", SIDEBAR, "#cfc9e2", "#b3a9d9"),
-            ("Log.Vertical.TScrollbar", PANEL, "#cfcade", "#a89fc9"),
-        ):
-            hidden = name.replace(".Vertical.TScrollbar", "Hidden.Vertical.TScrollbar")
-            layout = [("Vertical.Scrollbar.trough", {
-                "sticky": "ns", "children": [("Vertical.Scrollbar.thumb", {"expand": "1", "sticky": "nswe"})],
-            })]
-            for style_name, face, face_active in ((name, thumb, active), (hidden, trough, trough)):
-                style.layout(style_name, layout)
-                style.configure(style_name, background=face, troughcolor=trough,
-                                bordercolor=trough, lightcolor=face, darkcolor=face,
-                                borderwidth=0, arrowsize=8, width=8)
-                style.map(style_name, background=[("active", face_active)])
         self.button_images = []
         for name, fill, edge, text_color, hover, backdrop, typeface, disabled, disabled_fg, focus in (
             ("TButton", PANEL, BORDER, INK, "#f5f4fc", BACKGROUND, self.body_font,
              ("#eeecf5", "#e9e5f0"), "#a6a1b4", ACCENT),
-            ("Ghost.TButton", BACKGROUND, BORDER, INK, "#edebf7", BACKGROUND, self.body_font,
+            ("Ghost.TButton", PANEL, BORDER, INK, "#f6f4fd", BACKGROUND, self.body_font,
              ("#eeecf5", "#e9e5f0"), "#a6a1b4", ACCENT),
             ("Primary.TButton", ACCENT, ACCENT, "#ffffff", ACCENT_ACTIVE, BACKGROUND, self.section_font,
              ("#dcd9ea", "#dcd9ea"), "#9a95ab", ACCENT),
             ("Pull.TButton", PANEL, BORDER, INK, "#f5f4fc", BACKGROUND, self.section_font,
              ("#dcd9ea", "#dcd9ea"), "#9a95ab", ACCENT),
-            ("Quiet.TButton", PANEL, BORDER, MUTED, "#f5f4fc", PANEL, self.small_font,
+            ("Quiet.TButton", PANEL, BORDER, INK, "#f6f4fd", PANEL, self.body_font,
              (PANEL, BORDER), "#b3aec2", ACCENT),
             ("Link.TButton", PANEL, PANEL, ACCENT, TINT, PANEL, self.body_font,
              (PANEL, PANEL), "#b3aec2", ACCENT),
-            ("Side.TButton", SIDEBAR, SIDEBAR, INK, SIDEBAR_HOVER, SIDEBAR, self.body_font,
-             (SIDEBAR, SIDEBAR), SIDEBAR_MUTED, ACCENT),
-            ("Nav.TButton", PANEL, PANEL, INK, "#f7f5fd", SIDEBAR, self.nav_font,
-             (PANEL, PANEL), SIDEBAR_MUTED, ACCENT),
-            ("NavQuiet.TButton", SIDEBAR, SIDEBAR, "#4d4863", SIDEBAR_HOVER, SIDEBAR, self.nav_font,
-             (SIDEBAR, SIDEBAR), SIDEBAR_MUTED, ACCENT),
-            ("Add.TButton", PANEL, "#d6cff0", ACCENT, "#f3f0fc", SIDEBAR, self.body_font,
-             (PANEL, "#d6cff0"), SIDEBAR_MUTED, ACCENT),
-            ("Project.TButton", SIDEBAR, SIDEBAR, "#3c3753", SIDEBAR_HOVER, SIDEBAR, self.body_font,
-             (SIDEBAR, SIDEBAR), SIDEBAR_MUTED, ACCENT),
-            ("SelectedProject.TButton", PANEL, ACCENT, INK, "#fbfaff", SIDEBAR, self.body_font,
-             (PANEL, ACCENT), SIDEBAR_MUTED, ACCENT),
+            ("Side.TButton", PANEL, BORDER, INK, "#f7f5fd", SIDEBAR, self.body_font,
+             (PANEL, BORDER), SIDEBAR_MUTED, ACCENT),
+            ("Nav.TButton", TINT, TINT, ACCENT_DEEP, "#e5dffa", SIDEBAR, self.nav_font,
+             (TINT, TINT), SIDEBAR_MUTED, TINT),
+            ("Add.TButton", PANEL, BORDER, INK, "#f6f4fd", SIDEBAR, self.body_font,
+             (PANEL, BORDER), SIDEBAR_MUTED, ACCENT),
+            ("Project.TButton", SIDEBAR, SIDEBAR, INK, SIDEBAR_HOVER, SIDEBAR, self.small_font,
+             (SIDEBAR, SIDEBAR), SIDEBAR_MUTED, SIDEBAR),
+            ("SelectedProject.TButton", TINT, TINT, ACCENT_DEEP, "#e8e2fa", SIDEBAR, self.small_font,
+             (TINT, TINT), SIDEBAR_MUTED, TINT),
             ("Field.TButton", "#f3f1fb", "#e4e1f1", "#4a4460", "#ece9fa", PANEL, self.body_font,
              ("#f3f1fb", "#e4e1f1"), "#b3aec2", ACCENT),
+            ("FieldLink.TButton", FIELD_FILL, FIELD_FILL, MUTED, TINT, FIELD_FILL, self.body_font,
+             (FIELD_FILL, FIELD_FILL), "#c4bfd0", ACCENT),
             ("Stop.TButton", "#fdecec", "#f0c6c6", ERROR, "#f9dcdc", BACKGROUND, self.body_font,
              None, "#c9a2a2", "#e08e8e"),
         ):
@@ -195,27 +181,26 @@ class SyncApp:
                 hover=hover, canvas_background=backdrop, font=typeface,
                 disabled=disabled, disabled_foreground=disabled_fg, focus_border=focus,
             ))
-        style.configure("Primary.TButton", padding=(16, 12))
-        style.configure("Pull.TButton", padding=(16, 12))
+        style.configure("Primary.TButton", padding=(14, 6))
+        style.configure("Pull.TButton", padding=(14, 6))
         style.configure("Quiet.TButton", padding=(9, 3))
-        style.configure("Add.TButton", padding=(7, 1))
-        style.configure("Ghost.TButton", padding=(11, 4))
+        style.configure("Add.TButton", padding=(10, 3))
+        style.configure("Ghost.TButton", padding=(11, 3))
         style.configure("Field.TButton", padding=(8, 3))
-        for name in ("Nav.TButton", "NavQuiet.TButton"):
-            style.configure(name, anchor="w", padding=(12, 9))
-        style.configure("Side.TButton", anchor="w", padding=(10, 8))
+        style.configure("FieldLink.TButton", padding=(2, 0))
+        style.configure("Nav.TButton", anchor="w", padding=(12, 6))
+        style.configure("Side.TButton", anchor="w", padding=(10, 5))
         for name in ("Project.TButton", "SelectedProject.TButton"):
-            style.configure(name, anchor="w", padding=(6, 9))
-        for name, backdrop, fill, edge, text_color, focus in (
-            ("Search.TEntry", SIDEBAR, PANEL, "#d9d3ee", INK, ACCENT),
-            ("Field.TEntry", PANEL, "#fbfafe", "#dedbe9", INK, ACCENT),
+            style.configure(name, anchor="w", padding=(8, 5))
+        for name, backdrop, fill, edge, text_color, focus, pad in (
+            ("Search.TEntry", SIDEBAR, PANEL, "#e4dfef", INK, ACCENT, (32, 2)),
+            ("Field.TEntry", PANEL, FIELD_FILL, "#dedbe9", INK, ACCENT, (4, 4)),
         ):
             self.button_images.extend(entry_style(
                 style, self.root, name, background=backdrop, fill=fill, border=edge,
                 foreground=text_color, focus_border=focus,
             ))
-        style.configure("Search.TEntry", padding=(30, 4))
-        style.configure("Field.TEntry", padding=(4, 4))
+            style.configure(name, padding=pad)
 
     def build(self):
         self.root.columnconfigure(2, weight=1)
@@ -226,267 +211,207 @@ class SyncApp:
         self.build_project_panel()
 
     def build_sidebar(self):
-        sidebar = ttk.Frame(self.root, style="Side.TFrame", padding=(16, 22), width=300)
+        sidebar = ttk.Frame(self.root, style="Side.TFrame", padding=(14, 20), width=232)
         sidebar.grid(row=0, column=0, sticky="ns")
         sidebar.grid_propagate(False)
         sidebar.columnconfigure(0, weight=1)
-        sidebar.rowconfigure(6, weight=1)
+        sidebar.rowconfigure(5, weight=1)
         brand = ttk.Frame(sidebar, style="Side.TFrame")
-        brand.grid(row=0, column=0, sticky="ew", pady=(0, 24))
-        badge = RoundedPanel(brand, background=SIDEBAR, fill=ACCENT, border=ACCENT, padding=8, radius=12)
-        badge.grid(row=0, column=0, padx=(0, 11))
-        vector_icon(badge.content, 22, background=ACCENT, kind="layers", color="#ffffff").pack()
+        brand.grid(row=0, column=0, sticky="ew", pady=(0, 20))
+        badge = RoundedPanel(brand, background=SIDEBAR, fill=ACCENT, border=ACCENT, padding=10, radius=13)
+        badge.grid(row=0, column=0, rowspan=2, padx=(0, 12))
+        vector_icon(badge.content, 24, background=ACCENT, kind="code", color="#ffffff").pack()
         ttk.Label(brand, text="ZFile 代码同步", font=self.brand_font, style="Side.TLabel").grid(
-            row=0, column=1, sticky="w",
+            row=0, column=1, sticky="sw",
+        )
+        ttk.Label(brand, text="多项目 · 双向同步", style="SideCaption.TLabel").grid(
+            row=1, column=1, sticky="nw", pady=(2, 0),
         )
         self.nav_projects = ttk.Button(
             sidebar, text="项目管理", style="Nav.TButton", command=self.focus_project,
         )
-        self.nav_projects.grid(row=1, column=0, sticky="ew", pady=(0, 4))
+        self.nav_projects.grid(row=1, column=0, sticky="ew")
         ButtonIcon(
             self.nav_projects, "folder", size=18, color=ACCENT, font=self.nav_font,
-            bg=PANEL, hover_bg="#f7f5fd", padx=12, anchor="w",
+            bg=TINT, hover_bg="#e5dffa", padx=12, anchor="w",
         )
-        self.nav_settings = ttk.Button(sidebar, text="设置", style="NavQuiet.TButton", command=self.show_settings)
-        self.nav_settings.grid(row=2, column=0, sticky="ew")
-        ButtonIcon(
-            self.nav_settings, "sliders", size=18, color=SIDEBAR_ICON, font=self.nav_font,
-            bg=SIDEBAR, hover_bg=SIDEBAR_HOVER, padx=12, anchor="w",
-        )
-        tk.Frame(sidebar, background=SIDEBAR_LINE, height=1).grid(row=3, column=0, sticky="ew", pady=(16, 16))
         project_heading = ttk.Frame(sidebar, style="Side.TFrame")
-        project_heading.grid(row=4, column=0, sticky="ew", pady=(0, 12))
-        project_heading.columnconfigure(1, weight=1)
-        ttk.Label(project_heading, text="项目列表", style="Side.TLabel", font=self.section_font).grid(
-            row=0, column=0, sticky="w",
-        )
-        count_badge = RoundedPanel(project_heading, background=SIDEBAR, fill="#dfd9f2", border="#dfd9f2",
-                                   padding=3, radius=9)
-        count_badge.grid(row=0, column=1, sticky="w", padx=(8, 0))
-        tk.Label(count_badge.content, textvariable=self.project_count, background="#dfd9f2",
-                 foreground=ACCENT, font=self.small_font).pack(padx=4)
-        # 按实际文字宽度布局，避免 Windows 中文和全角加号超出固定的英文字符宽度。
+        project_heading.grid(row=2, column=0, sticky="ew", pady=(26, 10))
+        project_heading.columnconfigure(0, weight=1)
+        ttk.Label(project_heading, textvariable=self.project_heading, style="Side.TLabel",
+                  font=self.section_font).grid(row=0, column=0, sticky="w")
         self.add_button = ttk.Button(
-            project_heading, text="＋", width=0, style="Add.TButton", command=self.add_project,
+            project_heading, text="添加", width=0, style="Add.TButton", command=self.add_project,
         )
-        self.add_button.grid(row=0, column=2, sticky="e")
+        self.add_button.grid(row=0, column=1, sticky="e")
+        ButtonIcon(
+            self.add_button, "plus", size=14, color=INK, font=self.body_font,
+            bg=PANEL, hover_bg="#f6f4fd", gap=5, padx=10, anchor="center",
+        )
+        ttk.Label(sidebar, text="搜索项目", style="SideCaption.TLabel").grid(
+            row=3, column=0, sticky="w", pady=(0, 5),
+        )
         search = ttk.Frame(sidebar, style="Side.TFrame")
-        search.grid(row=5, column=0, sticky="ew", pady=(0, 13))
+        search.grid(row=4, column=0, sticky="ew", pady=(0, 14))
         search.columnconfigure(0, weight=1)
         self.search_entry = ttk.Entry(search, textvariable=self.project_query, width=1, style="Search.TEntry")
         self.search_entry.grid(row=0, column=0, sticky="ew")
         self.search_entry.bind("<Escape>", lambda event: self.project_query.set(""))
         vector_icon(self.search_entry, 15, background=PANEL, kind="search", color=SIDEBAR_ICON).place(
-            x=10, rely=0.5, anchor="w",
+            x=11, rely=0.5, anchor="w",
         )
         # 占位提示只覆盖显示，不写入搜索变量，避免把提示词当成筛选条件。
-        self.search_hint = tk.Label(self.search_entry, text="搜索项目", background=PANEL,
+        self.search_hint = tk.Label(self.search_entry, text="搜索项目...", background=PANEL,
                                     foreground=SEARCH_HINT, font=self.body_font)
-        self.search_hint.place(x=31, rely=0.5, anchor="w")
+        self.search_hint.place(x=33, rely=0.5, anchor="w")
         self.search_hint.bind("<Button-1>", lambda event: self.search_entry.focus_set())
         self.search_entry.bind("<FocusIn>", lambda event: self.update_search_hint())
         self.search_entry.bind("<FocusOut>", lambda event: self.update_search_hint())
         project_panel = ttk.Frame(sidebar, style="Side.TFrame")
-        project_panel.grid(row=6, column=0, sticky="nsew")
+        project_panel.grid(row=5, column=0, sticky="nsew")
         project_panel.columnconfigure(0, weight=1)
         project_panel.rowconfigure(0, weight=1)
         self.project_list = ProjectList(
             project_panel, background=SIDEBAR, color=SIDEBAR_ICON, selected_color=ACCENT,
-            typeface=self.body_font, on_select=self.select_project,
-            selected_fill=PANEL, hover_fill=SIDEBAR_HOVER, selected_hover_fill="#fbfaff",
+            typeface=self.small_font, on_select=self.select_project, icon_kind="branch",
+            selected_fill=TINT, hover_fill=SIDEBAR_HOVER, selected_hover_fill="#e8e2fa",
         )
         self.project_list.grid(row=0, column=0, sticky="nsew")
-        self.list_empty = ttk.Label(project_panel, style="SideCaption.TLabel", wraplength=235)
-        tk.Frame(sidebar, background=SIDEBAR_LINE, height=1).grid(row=7, column=0, sticky="ew", pady=(14, 10))
+        self.list_empty = ttk.Label(project_panel, style="SideCaption.TLabel", wraplength=200)
         footer = ttk.Frame(sidebar, style="Side.TFrame")
-        footer.grid(row=8, column=0, sticky="ew")
+        footer.grid(row=6, column=0, sticky="ew", pady=(14, 0))
         footer.columnconfigure(0, weight=1)
         self.default_button = ttk.Button(
-            footer, text="默认 ZFile 设置", style="Side.TButton", command=self.show_settings,
+            footer, text="⚙  默认 ZFile 设置", style="Side.TButton", command=self.show_settings,
         )
         self.default_button.grid(row=0, column=0, sticky="ew")
-        ButtonIcon(
-            self.default_button, "sliders", size=18, color=SIDEBAR_ICON, font=self.body_font,
-            bg=SIDEBAR, hover_bg=SIDEBAR_HOVER, padx=10, anchor="w",
+        ttk.Label(footer, text="›", style="SideCaption.TLabel", font=self.section_font).grid(
+            row=0, column=1, padx=(4, 6),
         )
-        ttk.Label(footer, text="›", style="SideCaption.TLabel", font=self.section_font).grid(row=0, column=1, padx=(4, 6))
+        ttk.Label(footer, text="全局连接 · 所有项目", style="SideCaption.TLabel").grid(
+            row=1, column=0, columnspan=2, sticky="w", padx=(2, 0), pady=(8, 0),
+        )
 
     def update_search_hint(self):
         if self.project_query.get() or self.root.focus_get() is self.search_entry:
             self.search_hint.place_forget()
         else:
-            self.search_hint.place(x=30, rely=0.5, anchor="w")
+            self.search_hint.place(x=33, rely=0.5, anchor="w")
 
     def focus_project(self):
         self.project_list.focus_set()
 
     def build_project_panel(self):
-        layout = ttk.Frame(self.root, padding=(30, 18))
+        layout = ttk.Frame(self.root, padding=(28, 18))
         layout.grid(row=0, column=2, sticky="nsew")
         layout.columnconfigure(0, weight=1)
-        layout.rowconfigure(7, weight=1)
+        layout.rowconfigure(5, weight=1)
 
         toolbar = ttk.Frame(layout)
-        toolbar.grid(row=0, column=0, sticky="ew")
+        toolbar.grid(row=0, column=0, sticky="ew", pady=(0, 16))
         toolbar.columnconfigure(0, weight=1)
         self.breadcrumb_label = ttk.Label(toolbar, textvariable=self.breadcrumb, foreground=MUTED)
         self.breadcrumb_label.grid(row=0, column=0, sticky="w")
         self.refresh_button = ttk.Button(toolbar, text="↻  刷新仓库", style="Ghost.TButton", command=self.refresh_project)
         self.refresh_button.grid(row=0, column=1, sticky="e", padx=(12, 8))
         self.project_button = ttk.Button(
-            toolbar, text="项目设置", style="Ghost.TButton",
+            toolbar, text="⚙  项目设置", style="Ghost.TButton",
             command=lambda: self.show_settings(self.active_project()),
         )
         self.project_button.grid(row=0, column=2, sticky="e")
-        ButtonIcon(
-            self.project_button, "sliders", size=16, color="#4b4560", font=self.body_font,
-            bg=BACKGROUND, hover_bg="#edebf7", padx=11, gap=6,
-        )
         toolbar.bind("<Configure>", self.resize_heading)
-        tk.Frame(layout, background="#e9e6f2", height=1).grid(row=1, column=0, sticky="ew", pady=(10, 14))
 
         self.heading = heading = ttk.Frame(layout)
-        heading.grid(row=2, column=0, sticky="ew", pady=(0, 10))
-        heading.columnconfigure(0, weight=1)
+        heading.grid(row=1, column=0, sticky="ew", pady=(0, 18))
+        heading.columnconfigure(1, weight=1)
+        self.project_tile = RoundedPanel(heading, background=BACKGROUND, fill=PANEL, border=BORDER,
+                                         padding=14, radius=14)
+        self.project_tile.grid(row=0, column=0, rowspan=2, sticky="n", padx=(0, 16))
+        vector_icon(self.project_tile.content, 26, background=PANEL, kind="folder", color=INK).pack()
         self.title_label = ttk.Label(heading, textvariable=self.display_title, style="PageTitle.TLabel",
                                      width=1, anchor="w")
-        self.title_label.grid(row=0, column=0, sticky="ew")
-        self.status_block = ttk.Frame(heading)
-        self.status_block.grid(row=0, column=1, sticky="ne", padx=(16, 0))
-        self.stop_button = ttk.Button(self.status_block, text="■  停止", style="Stop.TButton", command=self.stop)
-        self.stop_button.grid(row=0, column=0, sticky="e", padx=(0, 10))
-        self.stop_button.grid_remove()
-        self.status_pill = RoundedPanel(
-            self.status_block, background=BACKGROUND, fill=TINT, border=TINT_BORDER, padding=7, radius=16,
-        )
-        self.status_pill.grid(row=0, column=1, sticky="e")
-        self.status_label = tk.Label(self.status_pill.content, textvariable=self.status, background=TINT,
-                                     foreground=ACCENT, font=self.section_font, anchor="e")
-        self.status_label.pack(padx=6)
-        self.last_sync_label = ttk.Label(self.status_block, textvariable=self.last_sync_text,
-                                         foreground=MUTED, font=self.small_font)
-        self.last_sync_label.grid(row=1, column=1, sticky="e", pady=(6, 0))
-        self.last_sync_label.grid_remove()
-        heading.bind("<Configure>", self.resize_heading)
-
-        self.branch_chip = RoundedPanel(layout, background=BACKGROUND, fill=PANEL, border=BORDER,
-                                        padding=6, radius=10)
-        self.branch_chip.grid(row=3, column=0, sticky="w", pady=(0, 12))
-        chip_row = tk.Frame(self.branch_chip.content, background=PANEL)
-        chip_row.pack(padx=6)
-        vector_icon(chip_row, 16, background=PANEL, kind="branch", color=SIDEBAR_ICON).pack(
-            side="left", padx=(0, 8),
-        )
-        branch_label = tk.Label(chip_row, textvariable=self.branch_display, background=PANEL, foreground=INK,
+        self.title_label.grid(row=0, column=1, sticky="ew")
+        self.status_label = tk.Label(heading, textvariable=self.heading_status_text, background=BACKGROUND,
+                                     foreground=SUCCESS, font=self.body_font, anchor="w")
+        self.status_label.grid(row=1, column=1, sticky="w", pady=(6, 0))
+        self.heading_tools = tk.Frame(heading, background=BACKGROUND)
+        self.heading_tools.grid(row=0, column=2, sticky="e", padx=(16, 0))
+        self.stop_button = ttk.Button(self.heading_tools, text="■  停止", style="Stop.TButton", command=self.stop)
+        self.stop_button.pack(side="left", padx=(0, 10))
+        self.stop_button.pack_forget()
+        self.branch_chip = RoundedPanel(self.heading_tools, background=BACKGROUND, fill=TINT, border=TINT,
+                                        padding=(10, 5), radius=9)
+        chip_row = tk.Frame(self.branch_chip.content, background=TINT)
+        chip_row.pack()
+        vector_icon(chip_row, 15, background=TINT, kind="branch", color=ACCENT).pack(side="left", padx=(0, 6))
+        branch_label = tk.Label(chip_row, textvariable=self.branch_display, background=TINT, foreground=ACCENT_DEEP,
                                 font=self.body_font)
         branch_label.pack(side="left")
         attach_tooltip(branch_label, lambda: self.branch_text.get(), typeface=self.body_font)
+        self.branch_chip.pack_forget()
+        heading.bind("<Configure>", self.resize_heading)
 
-        self.detail = RoundedPanel(layout, background=BACKGROUND, fill=PANEL, border=BORDER, padding=16, radius=14)
-        self.detail.grid(row=4, column=0, sticky="ew")
+        self.detail = RoundedPanel(layout, background=BACKGROUND, fill=PANEL, border=BORDER, padding=18, radius=12)
+        self.detail.grid(row=2, column=0, sticky="ew")
         detail = self.detail.content
-        detail.columnconfigure((0, 2), weight=1, uniform="ends")
-        local = tk.Frame(detail, background=PANEL)
-        local.grid(row=0, column=0, sticky="nsew")
-        local.columnconfigure(1, weight=1)
-        local_tile = RoundedPanel(local, background=PANEL, fill=TILE_FILL, border=TILE_FILL, padding=10, radius=12)
-        local_tile.grid(row=0, column=0, rowspan=2, sticky="n", padx=(0, 14))
-        vector_icon(local_tile.content, 26, background=TILE_FILL, kind="folder",
-                    color="#7a6cf6", edge=ACCENT_ACTIVE).pack()
-        ttk.Label(local, text="本地仓库", style="Section.TLabel").grid(row=0, column=1, sticky="w")
-        self.repo_label = ttk.Label(local, textvariable=self.repo_display, style="Caption.TLabel",
-                                    font=self.small_font, justify="left", anchor="w")
-        self.repo_label.grid(row=1, column=1, sticky="ew", pady=(4, 0))
-        attach_tooltip(self.repo_label, lambda: self.repo_path.get(), typeface=self.body_font)
-        arrow = tk.Canvas(detail, width=44, height=44, background=PANEL, highlightthickness=0, takefocus=False)
-        arrow.grid(row=0, column=1, padx=20, sticky="n", pady=(4, 0))
-        arrow.create_oval(1, 1, 43, 43, fill=ACCENT, outline="")
-        # 双向箭头与上传／拉取方向一致：上方向左、下方向右。
-        arrow.create_line(31, 17.5, 10, 17.5, fill="#ffffff", width=2.6, capstyle="round", joinstyle="round")
-        arrow.create_line(15.2, 12.2, 10, 17.5, 15.2, 22.8, fill="#ffffff", width=2.6,
-                          capstyle="round", joinstyle="round")
-        arrow.create_line(13, 26.5, 34, 26.5, fill="#ffffff", width=2.6, capstyle="round", joinstyle="round")
-        arrow.create_line(28.8, 21.2, 34, 26.5, 28.8, 31.8, fill="#ffffff", width=2.6,
-                          capstyle="round", joinstyle="round")
-        remote = tk.Frame(detail, background=PANEL)
-        remote.grid(row=0, column=2, sticky="nsew")
-        remote.columnconfigure(1, weight=1)
-        remote_tile = RoundedPanel(remote, background=PANEL, fill=TILE_FILL, border=TILE_FILL, padding=10, radius=12)
-        remote_tile.grid(row=0, column=0, rowspan=2, sticky="n", padx=(0, 14))
-        vector_icon(remote_tile.content, 26, background=TILE_FILL, kind="cloud", color=ACCENT).pack()
-        remote_head = tk.Frame(remote, background=PANEL)
-        remote_head.grid(row=0, column=1, sticky="w")
-        ttk.Label(remote_head, text="ZFile 目录", style="Section.TLabel").pack(side="left")
-        self.site_link = ttk.Button(remote_head, text=" ", width=0, style="Link.TButton", command=self.open_site)
-        self.site_link.pack(side="left", padx=(6, 0))
-        ButtonIcon(
-            self.site_link, "external", size=15, color=ACCENT, font=self.body_font,
-            bg=PANEL, hover_bg=TINT, gap=0, padx=4,
+        detail.columnconfigure(0, weight=1)
+        head = tk.Frame(detail, background=PANEL)
+        head.grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 14))
+        vector_icon(head, 18, background=PANEL, kind="list", color=INK).pack(side="left", padx=(0, 8))
+        ttk.Label(head, text="项目配置", style="Section.TLabel").pack(side="left")
+        fields = tk.Frame(detail, background=PANEL)
+        fields.grid(row=1, column=0, columnspan=2, sticky="ew")
+        fields.columnconfigure((0, 1), weight=1, uniform="fields")
+        repo_holder = self._make_field(fields, "仓库目录", self.repo_display, self.repo_path,
+                                       copy_button=True)
+        repo_holder.grid(row=0, column=0, sticky="ew", padx=(0, 16))
+        branch_holder = self._make_field(fields, "当前分支", self.branch_display, self.branch_text)
+        branch_holder.grid(row=0, column=1, sticky="ew", padx=(16, 0))
+        name_holder = self._make_field(fields, "同步名称", self.sync_display, self.sync_name)
+        name_holder.grid(row=1, column=0, sticky="ew", padx=(0, 16), pady=(14, 0))
+        target_holder = self._make_field(fields, "ZFile 目录", self.target_display, self.zfile_value,
+                                         tooltip_getter=lambda: self.target_path.get())
+        target_holder.grid(row=1, column=1, sticky="ew", padx=(16, 0), pady=(14, 0))
+        ttk.Label(detail, textvariable=self.connection_summary, style="CardCaption.TLabel").grid(
+            row=2, column=0, columnspan=2, sticky="w", pady=(12, 0),
         )
-        self.target_label = ttk.Label(remote, textvariable=self.target_display, style="Caption.TLabel",
-                                      font=self.small_font, justify="left", anchor="w")
-        self.target_label.grid(row=1, column=1, sticky="ew", pady=(4, 0))
-        attach_tooltip(self.target_label, lambda: self.target_path.get(), typeface=self.body_font)
-        tk.Frame(detail, background="#ece9f4", height=1).grid(row=1, column=0, columnspan=3,
-                                                              sticky="ew", pady=(10, 9))
-        name_row = tk.Frame(detail, background=PANEL)
-        name_row.grid(row=2, column=0, columnspan=3, sticky="ew")
-        name_row.columnconfigure(1, weight=1)
-        ttk.Label(name_row, text="同步名称", style="CardCaption.TLabel",
-                  font=self.small_font).grid(row=0, column=0, sticky="w", padx=(0, 24))
-        self.sync_name_label = ttk.Label(name_row, textvariable=self.sync_display, style="Panel.TLabel",
-                                         anchor="w", justify="left")
-        self.sync_name_label.grid(row=0, column=1, sticky="ew")
-        attach_tooltip(self.sync_name_label, lambda: self.sync_name.get(), typeface=self.body_font)
-        self.edit_name_button = ttk.Button(
-            name_row, text=" ", width=0, style="Link.TButton",
-            command=lambda: self.show_settings(self.active_project()),
-        )
-        self.edit_name_button.grid(row=0, column=2, sticky="e", padx=(12, 0))
-        ButtonIcon(
-            self.edit_name_button, "pencil", size=15, color=ACCENT, font=self.body_font,
-            bg=PANEL, hover_bg=TINT, gap=0, padx=4,
-        )
-        tk.Frame(detail, background="#ece9f4", height=1).grid(row=3, column=0, columnspan=3,
-                                                              sticky="ew", pady=(9, 8))
-        source_row = tk.Frame(detail, background=PANEL)
-        source_row.grid(row=4, column=0, columnspan=3, sticky="ew")
-        ttk.Label(source_row, textvariable=self.target_summary, style="CardCaption.TLabel",
-                  font=self.small_font).pack(side="left")
-        self.source_link = ttk.Button(source_row, text="去设置", width=0, style="Link.TButton",
-                                      command=self.open_connection_settings)
-        self.source_link.pack(side="left", padx=(14, 0))
-        detail.bind("<Configure>", self.resize_detail)
 
         self.actions = ttk.Frame(layout)
-        self.actions.grid(row=5, column=0, sticky="ew", pady=(14, 8))
+        self.actions.grid(row=3, column=0, sticky="ew", pady=(18, 0))
         self.actions.columnconfigure((0, 1), weight=1, uniform="actions")
         self.upload_button = ttk.Button(
             self.actions, text="上传本地提交", style="Primary.TButton", command=lambda: self.start("upload"),
         )
         self.upload_button.grid(row=0, column=0, sticky="ew", padx=(0, 10))
         self.pull_button = ttk.Button(
-            self.actions, text="拉取远端提交", style="Pull.TButton", command=lambda: self.start("pull"),
+            self.actions, text="拉取对端提交", style="Pull.TButton", command=lambda: self.start("pull"),
         )
         self.pull_button.grid(row=0, column=1, sticky="ew", padx=(10, 0))
         # 按钮图标用矢量叠加，避免位图在 Retina 下被平滑放大而发糊。
         self.upload_icon = ButtonIcon(
-            self.upload_button, "cloud", size=22, color="#ffffff", font=self.section_font,
-            bg=ACCENT, hover_bg=ACCENT_ACTIVE, direction="up",
+            self.upload_button, "arrow-up", size=16, color="#ffffff", font=self.section_font,
+            bg=ACCENT, hover_bg=ACCENT_ACTIVE, gap=7,
         )
         self.pull_icon = ButtonIcon(
-            self.pull_button, "cloud", size=22, color=INK, font=self.section_font,
-            bg=PANEL, hover_bg="#f5f4fc", direction="down",
+            self.pull_button, "arrow-down", size=16, color=INK, font=self.section_font,
+            bg=PANEL, hover_bg="#f5f4fc", gap=7,
         )
 
-        self.hint_row = tk.Frame(layout, background=BACKGROUND)
-        self.hint_row.grid(row=6, column=0, sticky="ew", pady=(0, 12))
-        vector_icon(self.hint_row, 15, background=BACKGROUND, kind="info", color="#8a85a0").pack(side="left")
-        tk.Label(self.hint_row, text="仅上传已提交到 Git 的代码", background=BACKGROUND,
-                 foreground=MUTED, font=self.small_font).pack(side="left", padx=(7, 0))
+        self.banner = RoundedPanel(layout, background=BACKGROUND, fill=SUCCESS_FILL,
+                                   border=SUCCESS_BORDER, padding=(14, 10), radius=12)
+        self.banner.grid(row=4, column=0, sticky="ew", pady=(14, 0))
+        self.banner.grid_remove()
+        banner_body = self.banner.content
+        banner_body.columnconfigure(0, weight=1)
+        self.banner_title = tk.Label(banner_body, anchor="w", font=self.section_font,
+                                     background=SUCCESS_FILL, foreground="#137a3d")
+        self.banner_title.grid(row=0, column=0, sticky="ew")
+        self.banner_caption = tk.Label(banner_body, anchor="w", font=self.small_font,
+                                       background=SUCCESS_FILL, foreground="#4f7f62")
+        self.banner_caption.grid(row=1, column=0, sticky="ew", pady=(4, 0))
 
-        log_card = RoundedPanel(layout, background=BACKGROUND, fill=PANEL, border=BORDER, padding=16, radius=14)
-        log_card.grid(row=7, column=0, sticky="nsew")
+        log_card = RoundedPanel(layout, background=BACKGROUND, fill=PANEL, border=BORDER, padding=18, radius=12)
+        log_card.grid(row=5, column=0, sticky="nsew", pady=(16, 0))
         log_panel = log_card.content
         log_panel.columnconfigure(1, weight=1)
         log_panel.rowconfigure(1, weight=1)
@@ -496,6 +421,10 @@ class SyncApp:
         ttk.Label(log_head, text="同步日志", style="Section.TLabel").pack(side="left")
         self.clear_log_button = ttk.Button(log_panel, text="清空日志", style="Quiet.TButton", command=self.clear_log)
         self.clear_log_button.grid(row=0, column=2, sticky="e", pady=(0, 10))
+        ButtonIcon(
+            self.clear_log_button, "trash", size=13, color=MUTED, font=self.body_font,
+            bg=PANEL, hover_bg="#f6f4fd", gap=6, padx=8,
+        )
         self.log = tk.Text(
             log_panel, state="disabled", wrap="char", width=1, height=3, padx=2, pady=3,
             borderwidth=0, highlightthickness=1, highlightbackground=PANEL, highlightcolor=ACCENT,
@@ -507,43 +436,56 @@ class SyncApp:
         self.log.tag_configure("error", foreground=ERROR)
         self.log.tag_configure("hint", foreground=MUTED)
         self.log.tag_configure("chip", background=TINT, foreground=ACCENT)
-        scroll = AutoScrollbar(log_panel, orient="vertical", style="Log.Vertical.TScrollbar", command=self.log.yview)
-        scroll.grid(row=1, column=3, sticky="ns", padx=(6, 0))
+        scroll = ScrollThumb(log_panel, background=PANEL, thumb="#cbc7d4", active="#a9a4b6",
+                             command=self.log.yview, width=7)
+        scroll.grid(row=1, column=3, sticky="ns", padx=(5, 0))
         self.log.configure(yscrollcommand=scroll.set)
         self.write_log(reset=True)
 
+    def _make_field(self, parent, label_text, variable, source, *, tooltip_getter=None, copy_button=False):
+        """只读配置字段：跟随数据变量刷新，值按宽度省略，完整内容由工具提示展示。"""
+        holder = tk.Frame(parent, background=PANEL)
+        ttk.Label(holder, text=label_text, style="CardCaption.TLabel").pack(anchor="w")
+        box = RoundedPanel(holder, background=PANEL, fill=FIELD_FILL, border="#f1eff7", padding=(10, 6), radius=8)
+        box.pack(fill="x", pady=(6, 0))
+        content = box.content
+        content.columnconfigure(0, weight=1)
+        value = ttk.Label(content, textvariable=variable, style="Field.TLabel", width=1, anchor="w")
+        value.grid(row=0, column=0, sticky="ew")
+        attach_tooltip(value, tooltip_getter or source.get, typeface=self.body_font)
+
+        def fit(event=None):
+            width = value.winfo_width()
+            if width > 8:
+                variable.set(ellipsize(source.get(), self.body_font, width - 4))
+
+        value.bind("<Configure>", fit, add="+")
+        source.trace_add("write", lambda *args: fit())
+        self.root.after_idle(fit)
+        if copy_button:
+            copy = ttk.Button(content, text=" ", width=0, style="FieldLink.TButton", command=self.copy_repo_path)
+            copy.grid(row=0, column=1, sticky="e", padx=(6, 0))
+            ButtonIcon(copy, "copy", size=15, color=MUTED, font=self.body_font,
+                       bg=FIELD_FILL, hover_bg=TINT, gap=0, padx=2)
+            attach_tooltip(copy, lambda: "复制仓库路径", typeface=self.small_font)
+        return holder
+
+    def copy_repo_path(self):
+        path = self.repo_path.get()
+        if path:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(path)
+
     def resize_heading(self, event=None):
-        # 长项目名只在展示时省略，避免窄窗口的标题挤占状态胶囊和日志区域。
-        width = self.heading.winfo_width()
-        available = max(100, width - self.status_block.winfo_reqwidth() - 24)
+        tools_width = self.heading_tools.winfo_reqwidth()
+        available = max(120, self.heading.winfo_width() - 74 - tools_width - 24)
         self.display_title.set(ellipsize(self.title.get(), self.title_font, available))
         toolbar_width = self.breadcrumb_label.master.winfo_width()
         breadcrumb_width = max(100, toolbar_width - self.refresh_button.winfo_reqwidth()
                                - self.project_button.winfo_reqwidth() - 40)
         crumb = f"项目管理  ›  {self.title.get()}" if self.active_project() else "项目管理"
         self.breadcrumb.set(ellipsize(crumb, self.body_font, breadcrumb_width))
-        self.branch_display.set(ellipsize(self.branch, self.body_font, max(120, width - 40)))
-
-    def resize_detail(self, event=None):
-        width = self.detail.content.winfo_width()
-        if width <= 1:
-            return
-        wrap = max(150, width // 2 - 130)
-        self.repo_display.set(wrap_two_lines(self.repo_path.get(), self.small_font, wrap))
-        self.target_display.set(wrap_two_lines(self.target_path.get(), self.small_font, wrap))
-        self.sync_display.set(ellipsize(self.sync_name.get(), self.body_font, max(200, width - 160)))
-
-    def open_site(self):
-        project = self.active_project()
-        if project is None:
-            return
-        connection = project.connection or self.settings.default
-        if connection.site:
-            webbrowser.open(connection.site)
-
-    def open_connection_settings(self):
-        project = self.active_project()
-        self.show_settings(project if project and project.connection else None)
+        self.branch_display.set(ellipsize(self.branch, self.body_font, 220))
 
     def restore_settings(self):
         try:
@@ -567,7 +509,7 @@ class SyncApp:
         folders = [Path(project.path).name or project.name for project in self.settings.projects]
         counts = Counter(folder.casefold() for folder in folders)
         query = self.project_query.get().strip().casefold()
-        self.project_count.set(str(len(self.settings.projects)))
+        self.project_heading.set(f"项目列表 ({len(self.settings.projects)})")
         rows = []
         for project, folder in zip(self.settings.projects, folders):
             if query and query not in f"{folder} {project.name} {project.path}".casefold():
@@ -576,7 +518,7 @@ class SyncApp:
             if counts[folder.casefold()] > 1 and folder != project.name:
                 name = f"{folder}  ·  {project.name}"
             rows.append((name, project.path))
-        self.project_list.set_rows(rows, self.settings.selected, statuses=self.sync_ok)
+        self.project_list.set_rows(rows, self.settings.selected)
         if rows:
             self.list_empty.place_forget()
         else:
@@ -587,39 +529,33 @@ class SyncApp:
         project = self.active_project()
         self.branch = ""
         self.title.set((Path(project.path).name or project.name) if project else "选择项目")
-        self.resize_heading()
         self.repo_path.set(project.path if project else "")
         self.branch_text.set("")
         self.sync_name.set(project.name if project else "")
         self.target_path.set("")
-        self.target_summary.set("")
-        self.resize_detail()
-        # 上次同步时间只展示本次打开期间真实成功过的记录，不虚构历史。
-        if project and project.path in self.last_sync:
-            self.last_sync_text.set(f"上次同步 {self.last_sync[project.path]}")
-            self.last_sync_label.grid()
-        else:
-            self.last_sync_label.grid_remove()
-        # 未取得分支时直接隐藏标签，避免用占位符冒充仓库信息。
-        self.branch_chip.grid_remove()
+        self.target_display.set("")
+        self.zfile_value.set("")
+        self.connection_summary.set("")
+        self.hide_banner()
+        self.branch_chip.pack_forget()
+        self.resize_heading()
         self.set_busy(self.busy)
         if project is None:
             self.detail.grid_remove()
             self.actions.grid_remove()
-            self.hint_row.grid_remove()
             if update_status:
                 self.set_status("添加本地文件夹后即可同步。")
             return
         self.detail.grid()
         self.actions.grid()
-        self.hint_row.grid()
 
         connection = project.connection or self.settings.default
         source = "项目自定义设置" if project.connection else "默认 ZFile 设置"
-        account = f"账号 {connection.username}" if connection.username else "账号未设置"
-        self.target_path.set(f"{connection.site.rstrip('/')}/{connection.storage}/{connection.folder.lstrip('/')}")
-        self.target_summary.set(f"{source}  ·  {account}")
-        self.resize_detail()
+        storage = connection.storage.strip("/")
+        folder = connection.folder if connection.folder.startswith("/") else "/" + connection.folder
+        self.target_path.set(f"{connection.site.rstrip('/')}/{storage}{folder}")
+        self.zfile_value.set(f"/{storage}{folder}")
+        self.connection_summary.set(f"{source}  ·  {connection.site}")
         try:
             repo, branch = inspect_repository(project.path)
             if repo != Path(project.path):
@@ -631,28 +567,27 @@ class SyncApp:
             return
         self.branch = branch
         self.branch_text.set(branch)
-        self.branch_chip.grid()
+        self.branch_chip.pack(side="left")
         self.resize_heading()
-        self.resize_detail()
         if update_status:
-            self.set_status("仓库已就绪")
+            self.set_status("本地 Git 仓库 · ZFile 已连接", completed=True)
         self.set_busy(self.busy)
 
     def set_busy(self, busy):
         self.busy = busy
         if busy:
-            self.stop_button.grid()
+            if self.branch_chip.winfo_manager():
+                self.stop_button.pack(side="left", before=self.branch_chip, padx=(0, 10))
+            else:
+                self.stop_button.pack(side="left", padx=(0, 10))
             self.stop_button.state(("disabled",) if self.stopping else ("!disabled",))
         else:
-            self.stop_button.grid_remove()
+            self.stop_button.pack_forget()
         can_edit = self.ready and not busy
-        for widget in (self.add_button, self.default_button, self.nav_settings, self.project_list, self.search_entry):
+        for widget in (self.add_button, self.default_button, self.project_list, self.search_entry):
             widget.state(("!disabled",) if can_edit else ("disabled",))
         self.project_button.state(("!disabled",) if can_edit and self.active_project() else ("disabled",))
         self.refresh_button.state(("!disabled",) if can_edit and self.active_project() else ("disabled",))
-        for widget in (self.edit_name_button, self.source_link):
-            widget.state(("!disabled",) if can_edit and self.active_project() else ("disabled",))
-        self.site_link.state(("!disabled",) if self.ready and self.active_project() else ("disabled",))
         self.clear_log_button.state(("!disabled",) if not busy else ("disabled",))
         for button in (self.upload_button, self.pull_button):
             button.state(("!disabled",) if can_edit and self.branch else ("disabled",))
@@ -680,7 +615,6 @@ class SyncApp:
             self.log.insert("end", "同步操作开始后，进度会显示在这里。", "hint")
         for timestamp, message, is_error, branch in entries:
             self.log.insert("end", f"{timestamp}   ", "time")
-            self.log.insert("end", "✕  " if is_error else "✓  ", "error" if is_error else "ok")
             if branch and branch in message:
                 before, _, after = message.partition(branch)
                 self.log.insert("end", before, "error" if is_error else ())
@@ -702,27 +636,44 @@ class SyncApp:
             self.write_log(reset=True)
 
     def set_status(self, text, failed=False, completed=False):
-        """胶囊只展示短状态，完整进度和错误详情保留在同步日志中。"""
-        icon = "✕" if failed else "✓" if completed else "•"
-        self.status.set(f"{icon}  {ellipsize(text, self.section_font, 250)}")
+        """标题下的状态行只放短状态，完整进度和错误详情保留在同步日志中。"""
         if failed:
-            fill, edge, foreground = "#fdecec", "#f3c9c9", ERROR
+            color = ERROR
         elif completed:
-            fill, edge, foreground = SUCCESS_FILL, SUCCESS_BORDER, SUCCESS
+            color = SUCCESS
         else:
-            fill, edge, foreground = TINT, TINT, ACCENT
-        self.status_pill.set_colors(fill, edge)
-        self.status_label.configure(background=fill, foreground=foreground)
+            color = ACCENT
+        self.heading_status_text.set(f"●  {ellipsize(text, self.body_font, 360)}")
+        self.status_label.configure(foreground=color)
+
+    def show_result_banner(self, kind, title, caption):
+        """结果横幅保留到下一次操作，颜色与标题图标区分成功、失败和停止。"""
+        if kind == "success":
+            fill, border, foreground, caption_color, icon = (
+                SUCCESS_FILL, SUCCESS_BORDER, "#137a3d", "#4f7f62", "✓  ")
+        elif kind == "error":
+            fill, border, foreground, caption_color, icon = (
+                ERROR_FILL, ERROR_BORDER, ERROR, "#8a5a55", "✕  ")
+        else:
+            fill, border, foreground, caption_color, icon = ("#f4f3fa", "#e5e2f0", INK, MUTED, "■  ")
+        self.banner.set_colors(fill, border)
+        self.banner_title.configure(text=icon + title, background=fill, foreground=foreground)
+        self.banner_caption.configure(text=caption, background=fill, foreground=caption_color)
+        self.banner.grid()
+
+    def hide_banner(self):
+        if hasattr(self, "banner"):
+            self.banner.grid_remove()
 
     def show_success_notice(self, label, project, branch, elapsed):
         """成功提醒停留三秒，不创建模态窗口、不抢焦点，后续操作可立即继续。"""
         self.dismiss_success_notice()
         notice = RoundedPanel(
-            self.root, background=BACKGROUND, fill="#e9f7ef", border="#bce2cd", padding=14,
+            self.root, background=BACKGROUND, fill=SUCCESS_FILL, border=SUCCESS_BORDER, padding=14,
         )
         tk.Label(
-            notice.content, text=f"✓  {label}成功", background="#e9f7ef",
-            foreground="#20683f", font=self.section_font, anchor="w",
+            notice.content, text=f"✓  {label}成功", background=SUCCESS_FILL,
+            foreground="#137a3d", font=self.section_font, anchor="w",
         ).pack(anchor="w")
         # 浮层只省略展示文本，完整项目和分支继续保留在同步日志中。
         details = [ellipsize(f"项目：{project}", self.body_font, 360),
@@ -730,8 +681,8 @@ class SyncApp:
         if elapsed is not None:
             details.append(f"用时：{elapsed:.1f} 秒")
         tk.Label(
-            notice.content, text="\n".join(details), background="#e9f7ef",
-            foreground="#20683f", font=self.body_font, justify="left", anchor="w",
+            notice.content, text="\n".join(details), background=SUCCESS_FILL,
+            foreground="#137a3d", font=self.body_font, justify="left", anchor="w",
         ).pack(anchor="w", pady=(5, 0))
         notice.place(relx=1, rely=1, x=-22, y=-22, anchor="se")
         notice.lift()
@@ -1029,6 +980,7 @@ class SyncApp:
         if self.busy or not self.ready or not project or not self.branch:
             return
         self.dismiss_success_notice()
+        self.hide_banner()
         connection = project.connection or self.settings.default
 
         label = "上传" if action == "upload" else "拉取"
@@ -1038,7 +990,7 @@ class SyncApp:
         self.operation_started = perf_counter()
         self.set_busy(True)
         self.upload_button.configure(text="正在上传…" if action == "upload" else "上传本地提交")
-        self.pull_button.configure(text="正在拉取…" if action == "pull" else "拉取远端提交")
+        self.pull_button.configure(text="正在拉取…" if action == "pull" else "拉取对端提交")
         self.upload_icon.layout()
         self.pull_icon.layout()
         self.set_status(f"正在{label}…")
@@ -1085,12 +1037,7 @@ class SyncApp:
                 project = self.active_project()
                 completed_project = project.name if project else "当前项目"
                 completed_branch = self.branch
-                if event == "done":
-                    self.last_sync[self.settings.selected] = datetime.now().astimezone().strftime("%H:%M:%S")
-                    self.sync_ok[self.settings.selected] = True
-                elif event == "error":
-                    self.sync_ok[self.settings.selected] = False
-                self.refresh_project(update_status=False)
+                self.refresh_project()
                 elapsed = perf_counter() - self.operation_started if self.operation_started is not None else None
                 if event == "stopped":
                     result = f"{label}已停止"
@@ -1099,14 +1046,20 @@ class SyncApp:
                 if elapsed is not None:
                     result += f" · 用时 {elapsed:.1f} 秒"
                 self.write_log(result, failed=event == "error")
-                self.set_status(result, failed=event == "error", completed=event == "done")
+                if event == "done":
+                    self.show_result_banner("success", result,
+                                            "上传仅包含已提交代码；两端使用相同的同步名称和分支。")
+                elif event == "error":
+                    self.show_result_banner("error", result, "详细错误见下方同步日志。")
+                else:
+                    self.show_result_banner("stopped", result, "已终止本次同步；重新操作前请确认仓库状态。")
                 if self.worker is not None:
                     self.worker.cleanup()
                     self.worker = None
                 self.set_busy(False)
                 self.render_project_list()
-                self.upload_button.configure(text="↻  重试上传" if event == "error" and label == "上传" else "上传本地提交")
-                self.pull_button.configure(text="↻  重试拉取" if event == "error" and label == "拉取" else "拉取远端提交")
+                self.upload_button.configure(text="重试上传" if event == "error" and label == "上传" else "上传本地提交")
+                self.pull_button.configure(text="重试拉取" if event == "error" and label == "拉取" else "拉取对端提交")
                 self.upload_icon.layout()
                 self.pull_icon.layout()
                 if self.closing:

@@ -213,26 +213,82 @@ def wrap_two_lines(text, typeface, width):
     return first + "\n" + ellipsize(rest, typeface, width)
 
 
-class AutoScrollbar(ttk.Scrollbar):
-    """内容能完整显示时把轨道画成底色，避免空列表仍占一条灰色滚动栏。
+class ScrollThumb(tk.Canvas):
+    """自绘细滚动条：只在内容溢出时画出圆角滑块，避免原生控件的重绘残留。"""
 
-    滚动条始终参与布局，只切换「可见／藏色」样式；网格增删会导致
-    macOS 留下旧像素残影，因此不再使用 grid_remove。
-    """
-
-    def __init__(self, master, *, orient, style, command):
-        super().__init__(master, orient=orient, style=style, command=command)
-        self.visible_style = style
-        self.hidden_style = style.replace(".Vertical.TScrollbar", "Hidden.Vertical.TScrollbar")
-        if self.hidden_style != style:
-            self.configure(style=self.hidden_style)
+    def __init__(self, master, *, background, thumb, active, command, width=8):
+        super().__init__(master, width=width, height=1, background=background,
+                         highlightthickness=0, takefocus=False)
+        self.thumb_color = thumb
+        self.active_color = active
+        self.command = command
+        self.first, self.last = 0.0, 1.0
+        self.dragging = False
+        self.drag_offset = 0.0
+        self.hover = False
+        self.bind("<Configure>", lambda event: self.redraw())
+        self.bind("<Button-1>", self.press)
+        self.bind("<B1-Motion>", self.drag)
+        self.bind("<ButtonRelease-1>", self.release)
+        self.bind("<Enter>", lambda event: self.set_hover(True))
+        self.bind("<Leave>", lambda event: self.set_hover(False))
 
     def set(self, first, last):
-        full = float(first) <= 0 and float(last) >= 1
-        style = self.hidden_style if full else self.visible_style
-        if str(self.cget("style")) != style:
-            self.configure(style=style)
-        super().set(first, last)
+        self.first, self.last = float(first), float(last)
+        self.redraw()
+
+    def set_hover(self, hover):
+        self.hover = hover
+        self.redraw()
+
+    def thumb_bounds(self):
+        height = self.winfo_height()
+        span = min(1.0, self.last) - max(0.0, self.first)
+        if height <= 1 or span >= 1:
+            return None
+        top = max(0.0, self.first) * height
+        length = max(28.0, span * height)
+        bottom = min(height, top + length)
+        return max(0.0, bottom - length), bottom
+
+    def redraw(self):
+        self.delete("all")
+        bounds = self.thumb_bounds()
+        if bounds is None:
+            self.configure(cursor="arrow")
+            return
+        self.configure(cursor="arrow")
+        top, bottom = bounds
+        color = self.active_color if self.hover or self.dragging else self.thumb_color
+        x = self.winfo_width() / 2
+        self.create_line(x, top + 3, x, bottom - 3, width=6, capstyle="round", fill=color)
+
+    def press(self, event):
+        bounds = self.thumb_bounds()
+        if bounds is None:
+            return
+        top, bottom = bounds
+        self.dragging = True
+        self.drag_offset = event.y - top if top <= event.y <= bottom else (bottom - top) / 2
+        self.moveto(event.y)
+        self.redraw()
+
+    def drag(self, event):
+        if self.dragging:
+            self.moveto(event.y)
+
+    def release(self, event):
+        self.dragging = False
+        self.redraw()
+
+    def moveto(self, pointer_y):
+        bounds = self.thumb_bounds()
+        height = self.winfo_height()
+        if bounds is None or height <= 1:
+            return
+        fraction = (pointer_y - self.drag_offset) / height
+        fraction = min(max(fraction, 0.0), 1.0 - (self.last - self.first))
+        self.command("moveto", fraction)
 
 
 class ProjectList(ttk.Frame):
@@ -240,13 +296,14 @@ class ProjectList(ttk.Frame):
 
     def __init__(self, parent, *, background, color, typeface, on_select,
                  selected_color=None, selected_fill="#ffffff", hover_fill="#e9e8f6",
-                 selected_hover_fill="#fbfaff", dot_color="#1fa04c"):
+                 selected_hover_fill="#fbfaff", dot_color="#1fa04c", icon_kind="folder"):
         super().__init__(parent, style="Side.TFrame")
         self.background = background
         self.icon_color = color
         self.selected_icon_color = selected_color or color
         self.row_fills = (selected_fill, hover_fill, selected_hover_fill)
         self.dot_color = dot_color
+        self.icon_kind = icon_kind
         self.typeface = typeface
         self.on_select = on_select
         self.rows = []
@@ -263,7 +320,8 @@ class ProjectList(ttk.Frame):
         self.inner = ttk.Frame(self.canvas, style="Side.TFrame")
         self.inner.columnconfigure(0, weight=1)
         self.window = self.canvas.create_window(0, 0, window=self.inner, anchor="nw")
-        self.scroll = AutoScrollbar(self, orient="vertical", style="Slim.Vertical.TScrollbar", command=self.canvas.yview)
+        self.scroll = ScrollThumb(self, background=background, thumb="#d8d2ea", active="#bdb3dd",
+                                  command=self.canvas.yview)
         self.scroll.grid(row=0, column=1, sticky="ns", padx=(5, 0))
         self.canvas.configure(yscrollcommand=self.scroll.set)
         self.inner.bind("<Configure>", self.update_scroll_region)
@@ -289,7 +347,7 @@ class ProjectList(ttk.Frame):
             button.grid(row=index, column=0, sticky="ew", pady=(0, 8))
             # 文件夹图标改用矢量叠加，Retina 下不会因位图放大而发糊。
             icon = ButtonIcon(
-                button, "folder", size=18,
+                button, self.icon_kind, size=18,
                 color=self.selected_icon_color if chosen else self.icon_color,
                 font=self.typeface, bg=row_fill, hover_bg=row_hover, padx=8, anchor="w",
             )
@@ -332,7 +390,7 @@ class ProjectList(ttk.Frame):
     def fit_names(self):
         for (name, _), button, icon in zip(self.rows, self.buttons, self.icons):
             # 为文件夹图标、状态点、间距和焦点边框预留空间，不能只按文字宽度截取。
-            available = max(20, button.winfo_width() - 64)
+            available = max(20, button.winfo_width() - 52)
             button.configure(text=ellipsize(name, self.typeface, available))
             icon.layout()
 
@@ -587,6 +645,36 @@ _ICONS = {
         ("poly", [(9.5, 4.5), (4.5, 4.5), (4.5, 19.5), (19.5, 19.5), (19.5, 14.5)], False),
         ("line", 11.5, 12.5, 19.5, 4.5),
         ("poly", [(14.5, 4.5), (19.5, 4.5), (19.5, 9.5)], False),
+    ],
+    "code": [
+        ("poly", [(8.5, 7.5), (3.8, 12), (8.5, 16.5)], False),
+        ("line", 13.2, 6.4, 10.6, 17.6),
+        ("poly", [(15.5, 7.5), (20.2, 12), (15.5, 16.5)], False),
+    ],
+    "arrow-up": [("line", 12, 19, 12, 5.5), ("poly", [(6.6, 10.9), (12, 5.5), (17.4, 10.9)], False)],
+    "arrow-down": [("line", 12, 5, 12, 18.5), ("poly", [(6.6, 13.1), (12, 18.5), (17.4, 13.1)], False)],
+    "plus": [("line", 12, 5, 12, 19), ("line", 5, 12, 19, 12)],
+    "copy": [
+        ("poly", [(8.5, 8.5), (8.5, 4.5), (19.5, 4.5), (19.5, 15.5), (15.5, 15.5)], False),
+        ("poly", [(4.5, 8.5), (15.5, 8.5), (15.5, 19.5), (4.5, 19.5)], True),
+    ],
+    "trash": [
+        ("line", 4, 6.5, 20, 6.5),
+        ("poly", [(9.2, 6.5), (9.2, 4), (14.8, 4), (14.8, 6.5)], False),
+        ("poly", [(6, 6.5), (7, 20), (17, 20), (18, 6.5)], False),
+        ("line", 10, 10, 10, 16.5),
+        ("line", 14, 10, 14, 16.5),
+    ],
+    "list": [
+        ("line", 9, 6, 20, 6), ("line", 9, 12, 20, 12), ("line", 9, 18, 20, 18),
+        ("dot", 4.5, 6, 1.4), ("dot", 4.5, 12, 1.4), ("dot", 4.5, 18, 1.4),
+    ],
+    "gear": [
+        ("ring", 12, 12, 4.6),
+        ("line", 12, 2.8, 12, 5.4), ("line", 12, 18.6, 12, 21.2),
+        ("line", 2.8, 12, 5.4, 12), ("line", 18.6, 12, 21.2, 12),
+        ("line", 5.5, 5.5, 7.3, 7.3), ("line", 16.7, 16.7, 18.5, 18.5),
+        ("line", 5.5, 18.5, 7.3, 16.7), ("line", 16.7, 7.3, 18.5, 5.5),
     ],
 }
 
