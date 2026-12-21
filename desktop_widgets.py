@@ -49,14 +49,38 @@ class PasswordEntry(ttk.Frame):
         self.entry.focus_set()
 
 
+def blend_color(color, target, ratio):
+    """按比例把颜色混向目标色；Canvas 没有 alpha，用近色分层模拟半透明。"""
+    ratio = max(0.0, min(1.0, ratio))
+    values = [
+        int(color[index:index + 2], 16) * (1 - ratio) + int(target[index:index + 2], 16) * ratio
+        for index in (1, 3, 5)
+    ]
+    return "#" + "".join(f"{round(value):02x}" for value in values)
+
+
+def rounded_points(width, height, margin, radius):
+    """生成圆角矩形轮廓的控制点；margin 是到外框的像素内缩量。"""
+    radius = max(1.0, min(radius, (width - 2 * margin) / 2, (height - 2 * margin) / 2))
+    left, top, right, bottom = margin, margin, width - margin, height - margin
+    return (
+        left + radius, top, right - radius, top, right, top, right, top + radius,
+        right, bottom - radius, right, bottom, right - radius, bottom,
+        left + radius, bottom, left, bottom, left, bottom - radius, left, top + radius, left, top,
+    )
+
+
 class RoundedPanel(tk.Frame):
     """保留正常的 Tk 布局与键盘语义，仅在内容后方绘制圆角背景。"""
 
-    def __init__(self, parent, *, background, fill, border, padding=16, radius=12):
+    def __init__(self, parent, *, background, fill, border, padding=16, radius=12,
+                 shadow=0, shadow_color="#ded8f0"):
         super().__init__(parent, background=background, borderwidth=0)
         self.fill = fill
         self.border = border
         self.radius = radius
+        self.shadow = shadow
+        self.shadow_color = shadow_color
         self.surface = tk.Canvas(self, background=background, highlightthickness=0, takefocus=False)
         self.surface.place(x=0, y=0, relwidth=1, relheight=1)
         self.content = tk.Frame(self, background=fill, borderwidth=0)
@@ -65,13 +89,15 @@ class RoundedPanel(tk.Frame):
 
     def draw(self, event=None):
         width, height = self.winfo_width(), self.winfo_height()
-        radius = min(self.radius, width / 2, height / 2)
-        points = (
-            radius, 1, width - radius, 1, width - 1, 1, width - 1, radius,
-            width - 1, height - radius, width - 1, height - 1, width - radius, height - 1,
-            radius, height - 1, 1, height - 1, 1, height - radius, 1, radius, 1, 1,
-        )
+        spread = max(0, min(self.shadow, (min(width, height) - 2) // 2))
         self.surface.delete("all")
+        # 由外到内逐层加深，仿出柔和投影；内层后画，靠近面板的一圈最深。
+        for step in range(spread):
+            ratio = 0.06 + 0.24 * step / max(1, spread - 1)
+            color = blend_color(self.fill, self.shadow_color, ratio)
+            points = rounded_points(width, height, step + 1, self.radius - step)
+            self.surface.create_polygon(points, smooth=True, splinesteps=24, fill=color, outline=color)
+        points = rounded_points(width, height, spread + 1, self.radius - spread)
         self.surface.create_polygon(points, smooth=True, splinesteps=24, fill=self.fill, outline=self.border)
 
     def set_colors(self, fill, border):

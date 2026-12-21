@@ -37,6 +37,9 @@ SIDEBAR_ICON = "#8f88a8"
 SEARCH_HINT = "#9a94ad"
 BORDER = "#ece9f3"
 FIELD_FILL = "#fbfafe"
+MENU_FIELD = "#f3f1f9"
+MENU_FIELD_FOCUS = "#ddd6ee"
+MENU_BORDER = "#e4ddf2"
 ACCENT = "#6a5cf5"
 ACCENT_ACTIVE = "#5847e8"
 ACCENT_DEEP = "#4f3fd6"
@@ -137,6 +140,8 @@ class SyncApp:
         self.section_font.configure(size=14, weight="bold")
         self.small_font = self.body_font.copy()
         self.small_font.configure(size=10)
+        self.menu_caption_font = self.small_font.copy()
+        self.menu_caption_font.configure(weight="bold")
         self.brand_font = self.body_font.copy()
         self.brand_font.configure(size=16, weight="bold")
         self.nav_font = self.body_font.copy()
@@ -208,12 +213,14 @@ class SyncApp:
         style.configure("FieldLink.TButton", padding=(2, 0))
         style.configure("Nav.TButton", anchor="w", padding=(12, 6))
         style.configure("Side.TButton", anchor="w", padding=(10, 5))
-        style.configure("BranchRow.TButton", anchor="w", padding=(8, 5))
+        style.configure("BranchRow.TButton", anchor="w", padding=(10, 0))
         for name in ("Project.TButton", "SelectedProject.TButton"):
             style.configure(name, anchor="w", padding=(8, 5))
         for name, backdrop, fill, edge, text_color, focus, pad in (
             ("Search.TEntry", SIDEBAR, PANEL, "#e4dfef", INK, ACCENT, (32, 2)),
             ("Field.TEntry", PANEL, FIELD_FILL, "#dedbe9", INK, ACCENT, (4, 4)),
+            # 下拉浮层的搜索框自带放大镜，横向留出图标位；聚焦只加深一圈浅紫描边。
+            ("Dropdown.TEntry", PANEL, MENU_FIELD, MENU_FIELD, INK, MENU_FIELD_FOCUS, (34, 0)),
         ):
             self.button_images.extend(entry_style(
                 style, self.root, name, background=backdrop, fill=fill, border=edge,
@@ -893,43 +900,53 @@ class SyncApp:
     def open_branch_menu(self, anchor, branches):
         """贴着触发控件展开：顶部搜索框实时筛选，当前分支打勾，点选或回车切换。"""
         menu_padding, row_gap, max_visible = 8, 2, 8
+        # 柔和投影画在面板内侧，宽度与位置按投影厚度回补，白色面板才能和触发字段对齐。
+        menu_shadow = 5
         overflowing = len(branches) > max_visible
         scroll_width = 11 if overflowing else 0
-        # 每行固定占用：左内边距 8 + 分支图标 15 + 间距 6 + 右侧勾选预留 20 + 右内边距 10。
-        fixed_width = 59
+        # 每行固定占用：左内边距 10 + 分支图标 15 + 间距 7 + 右侧勾选与留白 32。
+        fixed_width = 64
         width_cap = 440
         cap_text = width_cap - 2 * menu_padding - scroll_width - fixed_width
         widest = max(self.body_font.measure(ellipsize(branch, self.body_font, cap_text)) for branch in branches)
         needed = 2 * menu_padding + scroll_width + fixed_width + widest
         anchor_width = anchor.winfo_width() if anchor is not None and anchor.winfo_exists() else 0
-        menu_width = max(220, min(width_cap, max(needed, anchor_width if anchor_width > 1 else 0)))
-        text_width = menu_width - 2 * menu_padding - scroll_width - fixed_width
+        inner_width = max(220, min(width_cap, max(needed, anchor_width if anchor_width > 1 else 0)))
+        menu_width = inner_width + 2 * menu_shadow
+        text_width = inner_width - 2 * menu_padding - scroll_width - fixed_width
 
-        panel = RoundedPanel(self.root, background=BACKGROUND, fill=PANEL, border=TINT_BORDER,
-                             padding=menu_padding, radius=12)
+        panel = RoundedPanel(self.root, background=PANEL, fill=PANEL, border=MENU_BORDER,
+                             padding=menu_padding, radius=13, shadow=menu_shadow - 1)
         content = panel.content
         content.columnconfigure(0, weight=1)
-        content.rowconfigure(1, weight=1)
+        content.rowconfigure(2, weight=1)
 
         query = tk.StringVar(panel)
-        search = ttk.Entry(content, textvariable=query, width=1, style="Field.TEntry")
+        search = ttk.Entry(content, textvariable=query, width=1, style="Dropdown.TEntry")
         search.grid(row=0, column=0, sticky="ew", pady=(0, 8))
-        # 占位提示只覆盖显示，不写入搜索变量，和侧栏项目搜索保持一致。
-        hint = tk.Label(search, text="搜索本地分支…", background=FIELD_FILL, foreground=SEARCH_HINT,
+        vector_icon(search, 15, background=MENU_FIELD, kind="search", color=SEARCH_HINT).place(
+            x=12, rely=0.5, anchor="w",
+        )
+        # 占位提示只覆盖显示，不写入搜索变量；有焦点也保留，避免展开瞬间是一个空框。
+        hint = tk.Label(search, text="搜索分支", background=MENU_FIELD, foreground=SEARCH_HINT,
                         font=self.body_font)
         hint.bind("<Button-1>", lambda event: search.focus_set())
 
         def update_hint(*args):
-            if query.get() or search.focus_get() is search:
+            if query.get():
                 hint.place_forget()
             else:
-                hint.place(x=9, rely=0.5, anchor="w")
+                hint.place(x=46, rely=0.5, anchor="w")
 
         search.bind("<FocusIn>", update_hint, add="+")
         search.bind("<FocusOut>", update_hint, add="+")
 
+        caption = tk.Label(content, text="本地分支", background=PANEL, foreground=MUTED,
+                           font=self.menu_caption_font, anchor="w")
+        caption.grid(row=1, column=0, sticky="w", padx=(10, 0), pady=(0, 2))
+
         holder = tk.Frame(content, background=PANEL)
-        holder.grid(row=1, column=0, sticky="nsew")
+        holder.grid(row=2, column=0, sticky="nsew")
         holder.columnconfigure(0, weight=1)
         holder.rowconfigure(0, weight=1)
         canvas = tk.Canvas(holder, background=PANEL, highlightthickness=0, takefocus=False, width=1, height=1)
@@ -943,8 +960,7 @@ class SyncApp:
             if not canvas.winfo_exists():
                 return
             canvas.configure(scrollregion=canvas.bbox("all"))
-            canvas.yview_moveto(0.0)
-            # 内容或面板高度变化后主动同步一次，筛选后不会残留旧滚动条滑块。
+            # 这里不强制回到顶部：初次展开的布局事件会把当前分支的定位冲掉，筛选重建在 rebuild 里已回到顶部。
             if scroll is not None:
                 scroll.set(*canvas.yview())
 
@@ -978,7 +994,7 @@ class SyncApp:
             if filtered:
                 empty_label.grid_remove()
             else:
-                empty_label.grid(row=0, column=0, sticky="w", padx=8, pady=6)
+                empty_label.grid(row=0, column=0, sticky="w", padx=10, pady=6)
             for index, branch in enumerate(filtered):
                 current = branch == self.branch
                 label_text = ellipsize(branch, self.body_font, text_width)
@@ -989,11 +1005,11 @@ class SyncApp:
                 button.grid(row=index, column=0, sticky="ew", pady=(0, row_gap))
                 ButtonIcon(
                     button, "branch", size=15, color=ACCENT if current else MUTED, font=self.body_font,
-                    bg=PANEL, hover_bg=TINT, gap=6, padx=8, anchor="w",
+                    bg=PANEL, hover_bg=TINT, gap=7, padx=10, anchor="w",
                 )
                 if current:
                     check = tk.Label(button, text="✓", background=PANEL, foreground=ACCENT, font=self.body_font)
-                    check.place(relx=1.0, x=-10, rely=0.5, anchor="e")
+                    check.place(relx=1.0, x=-12, rely=0.5, anchor="e")
                     button.bind("<Enter>", lambda event, label=check: label.configure(background=TINT), add="+")
                     button.bind("<Leave>", lambda event, label=check: label.configure(background=PANEL), add="+")
                 if label_text != branch:
@@ -1013,6 +1029,7 @@ class SyncApp:
                 filtered.index(self.branch) if not wanted and self.branch in filtered else 0
             )
             canvas.yview_moveto(0)
+            update_hint()
             if layout:
                 rows = max(1, min(len(filtered), max_visible))
                 panel.place_configure(height=layout["height_for"](rows))
@@ -1045,10 +1062,15 @@ class SyncApp:
         search_height = search.winfo_reqheight()
         if search_height <= 1:
             search_height = self.body_font.metrics("linespace") + 12
+        caption_height = caption.winfo_reqheight()
+        if caption_height <= 1:
+            caption_height = self.menu_caption_font.metrics("linespace")
 
         def height_for(rows):
             # 每行按钮都带底部 row_gap，内容高度与面板高度对齐后筛选结果才不会多出 2 像素滚动条。
-            return 2 * menu_padding + search_height + 8 + rows * (row_height + row_gap)
+            inner_height = (2 * menu_padding + search_height + 8 + caption_height + 2
+                            + rows * (row_height + row_gap))
+            return inner_height + 2 * menu_shadow
 
         layout["height_for"] = height_for
         menu_height = height_for(min(len(branches), max_visible))
@@ -1062,11 +1084,15 @@ class SyncApp:
         else:
             ax, ay, aw, ah = 16, 16, 0, 0
         # 标题右侧的胶囊右对齐展开，配置卡字段左对齐展开；超出窗口时向另一侧翻折并夹在边界内。
-        x = ax + aw - menu_width if anchor is self.branch_chip else ax
+        # 投影占掉外层几像素，位置与尺寸都回补，白色面板才和触发控件严格对齐。
+        if anchor is self.branch_chip:
+            x = ax + aw - menu_width + menu_shadow
+        else:
+            x = ax - menu_shadow
         x = max(12, min(x, root_width - menu_width - 12))
-        y = ay + ah + 6
-        if y + menu_height > root_height - 12:
-            above = ay - menu_height - 6
+        y = ay + ah + 8 - menu_shadow
+        if y + menu_height - menu_shadow > root_height - 12:
+            above = ay - menu_height - 8 + menu_shadow
             y = above if above >= 12 else max(12, root_height - menu_height - 12)
         panel.place(x=x, y=y, width=menu_width, height=menu_height)
         panel.lift()
