@@ -15,6 +15,10 @@ from zfile import ZFile
 
 
 MANIFEST_FORMAT = "zfile-git-sync-v1"
+# 项目类型：Git 仓库只传已提交历史，普通文件夹打包现有文件。
+KIND_GIT = "git"
+KIND_FOLDER = "folder"
+PROJECT_KINDS = (KIND_GIT, KIND_FOLDER)
 
 
 def sha256_file(path):

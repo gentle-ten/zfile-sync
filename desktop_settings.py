@@ -15,7 +15,7 @@ from urllib.parse import urlsplit
 
 from bundle_git import SyncError
 from desktop_sync import DEFAULT_FOLDER, DEFAULT_SITE, DEFAULT_STORAGE
-from sync_bundle import validate_project
+from sync_bundle import KIND_GIT, PROJECT_KINDS, validate_project
 
 
 @dataclass
@@ -32,6 +32,8 @@ class Project:
     name: str
     # 空值表示跟随全局连接设置。
     connection: Optional[Connection] = None
+    # 旧版设置没有该字段，按 Git 仓库迁移。
+    kind: str = KIND_GIT
 
 
 @dataclass
@@ -95,7 +97,9 @@ def _validate_settings(settings):
             type(project) is not Project or not isinstance(project.path, str)
             or not Path(project.path).is_absolute() or not isinstance(project.name, str)
         ):
-            raise SyncError("项目需要本地仓库的绝对路径和有效的同步名称。")
+            raise SyncError("项目需要本地文件夹的绝对路径和有效的同步名称。")
+        if project.kind not in PROJECT_KINDS:
+            raise SyncError("项目类型无效，请重新添加项目。")
         project_paths.add(project.path)
         normalized_path = os.path.normcase(os.path.normpath(project.path))
         if normalized_path in paths:
@@ -172,14 +176,21 @@ class SettingsStore:
             raw = json.loads(data, object_pairs_hook=_json_object)
             if not isinstance(raw, dict) or set(raw) != {"version", "default", "projects", "selected"}:
                 raise ValueError("unexpected settings")
-            if type(raw["version"]) is not int or raw["version"] != 1 or not isinstance(raw["projects"], list):
+            # 版本 1 的项目没有类型字段，读取时按 Git 仓库迁移；保存统一写版本 2。
+            if type(raw["version"]) is not int or raw["version"] not in (1, 2) or not isinstance(
+                raw["projects"], list
+            ):
                 raise ValueError("unsupported settings")
+            expected_keys = {"path", "name", "connection"} if raw["version"] == 1 else {
+                "path", "name", "connection", "kind",
+            }
             projects = []
             for entry in raw["projects"]:
-                if not isinstance(entry, dict) or set(entry) != {"path", "name", "connection"}:
+                if not isinstance(entry, dict) or set(entry) != expected_keys:
                     raise ValueError("invalid project entry")
                 connection = None if entry["connection"] is None else _connection_from_json(entry["connection"])
-                projects.append(Project(entry["path"], entry["name"], connection))
+                kind = KIND_GIT if raw["version"] == 1 else entry["kind"]
+                projects.append(Project(entry["path"], entry["name"], connection, kind))
             settings = AppSettings(_connection_from_json(raw["default"]), projects, raw["selected"])
             _validate_settings(settings)
         except (TypeError, ValueError, SyncError):
@@ -193,7 +204,7 @@ class SettingsStore:
     def save(self, settings):
         """先完整写入临时文件，再替换原文件，防止写入中断丢失设置。"""
         _validate_settings(settings)
-        data = (json.dumps({"version": 1, **asdict(settings)}, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+        data = (json.dumps({"version": 2, **asdict(settings)}, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             with _settings_lock(self.path):

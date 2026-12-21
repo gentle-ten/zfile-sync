@@ -10,7 +10,7 @@ from pathlib import Path
 # 两个平台固定共用这一份源码；检查时不读取本机配置或系统凭据。
 RUNTIME_FILES = (
     "sync_app.py", "desktop_widgets.py", "desktop_sync.py", "desktop_settings.py", "desktop_worker.py",
-    "bundle_git.py", "sync_bundle.py", "zfile.py", "upload.py", "import.py",
+    "bundle_git.py", "sync_bundle.py", "folder_sync.py", "zfile.py", "upload.py", "import.py",
 )
 APP_NAME = "ZFile 代码同步.app"
 MAC_FILES = (

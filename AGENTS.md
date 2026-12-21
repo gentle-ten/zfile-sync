@@ -17,7 +17,7 @@
 - Windows EXE 源码为 `windows_launcher.c`，仅修改原生启动器时使用 `build_windows_launcher.py` 和 Zig 重建。日常修改共用 Python 源码后只校验当前文件夹，不需要编译器；Windows 专用运行文件列在 `build_packages.py` 的 `WINDOWS_FILES` 中。
 - 窗口在 `sync_app.py`，界面组件在 `desktop_widgets.py`。
 - 本机设置和系统凭据在 `desktop_settings.py`，同步编排在 `desktop_sync.py`。
-- Git 历史操作在 `bundle_git.py`，包选择与传输在 `sync_bundle.py`，ZFile 接口在 `zfile.py`。
+- Git 历史操作在 `bundle_git.py`，包选择与传输在 `sync_bundle.py`，普通文件夹打包与覆盖同步在 `folder_sync.py`，ZFile 接口在 `zfile.py`。
 - 只维护当前这一个完整文件夹，Mac／Windows 共用根目录源码，不再生成 `dist/` 或分系统 ZIP。修改后运行 `build_packages.py` 校验文件；旧 `Build Packages` 名称只作兼容检查入口。
 - Mac 应用固定读取旁边的根目录源码，不能单独复制 `.app`；Windows 整体复制本文件夹后双击 EXE。
 - 不在复制到其他电脑的运行副本中单独修复；需要分发的修改先回到本目录。

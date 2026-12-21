@@ -40,7 +40,7 @@ class SyncWorker:
             self.directory.cleanup()
             raise
         payload = {
-            "action": action, "repository": project.path, "project": project.name,
+            "action": action, "repository": project.path, "project": project.name, "kind": project.kind,
             "branch": branch, "connection": asdict(connection),
         }
         try:

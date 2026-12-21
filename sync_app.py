@@ -14,8 +14,9 @@ sys.dont_write_bytecode = True
 
 from bundle_git import SyncError
 from desktop_settings import AppSettings, Connection, CredentialStore, Project, SettingsStore
-from desktop_sync import default_project_name, find_repository, inspect_repository
+from desktop_sync import default_project_name, find_repository, inspect_folder, inspect_repository
 from desktop_worker import SyncWorker
+from sync_bundle import KIND_FOLDER, KIND_GIT
 from desktop_widgets import (
     ButtonIcon, CheckItem, PasswordEntry, ProjectList, RoundedPanel, ScrollThumb,
     ToggleSwitch, attach_tooltip, button_style, ellipsize, entry_style, vector_icon,
@@ -58,6 +59,9 @@ class SyncApp:
         self.ready = False
         self.busy = False
         self.branch = ""
+        self.kind = KIND_GIT
+        # 项目可用（仓库或文件夹有效）时才允许上传／拉取。
+        self.target_ready = False
         self.events = Queue()
         self.worker = None
         self.stopping = False
@@ -364,8 +368,10 @@ class SyncApp:
         fields.columnconfigure((0, 1), weight=1, uniform="fields")
         repo_holder = self._make_field(fields, "仓库目录", self.repo_display, self.repo_path,
                                        copy_button=True)
+        self.repo_field_caption = repo_holder.caption
         repo_holder.grid(row=0, column=0, sticky="ew", padx=(0, 16))
         branch_holder = self._make_field(fields, "当前分支", self.branch_display, self.branch_text)
+        self.branch_field_caption = branch_holder.caption
         branch_holder.grid(row=0, column=1, sticky="ew", padx=(16, 0))
         name_holder = self._make_field(fields, "同步名称", self.sync_display, self.sync_name)
         name_holder.grid(row=1, column=0, sticky="ew", padx=(0, 16), pady=(14, 0))
@@ -445,7 +451,10 @@ class SyncApp:
     def _make_field(self, parent, label_text, variable, source, *, tooltip_getter=None, copy_button=False):
         """只读配置字段：跟随数据变量刷新，值按宽度省略，完整内容由工具提示展示。"""
         holder = tk.Frame(parent, background=PANEL)
-        ttk.Label(holder, text=label_text, style="CardCaption.TLabel").pack(anchor="w")
+        caption = ttk.Label(holder, text=label_text, style="CardCaption.TLabel")
+        caption.pack(anchor="w")
+        # 普通文件夹项目复用同一组字段，标题随项目类型切换。
+        holder.caption = caption
         box = RoundedPanel(holder, background=PANEL, fill=FIELD_FILL, border="#f1eff7", padding=(10, 6), radius=8)
         box.pack(fill="x", pady=(6, 0))
         content = box.content
@@ -522,12 +531,16 @@ class SyncApp:
         if rows:
             self.list_empty.place_forget()
         else:
-            self.list_empty.configure(text="没有匹配的项目。" if self.settings.projects else "点击「添加」选择本地 Git 文件夹。")
+            self.list_empty.configure(
+                text="没有匹配的项目。" if self.settings.projects else "点击「添加」选择 Git 仓库或普通文件夹。",
+            )
             self.list_empty.place(x=10, y=12)
 
     def refresh_project(self, *, update_status=True):
         project = self.active_project()
         self.branch = ""
+        self.kind = KIND_GIT
+        self.target_ready = False
         self.title.set((Path(project.path).name or project.name) if project else "选择项目")
         self.repo_path.set(project.path if project else "")
         self.branch_text.set("")
@@ -536,6 +549,8 @@ class SyncApp:
         self.target_display.set("")
         self.zfile_value.set("")
         self.connection_summary.set("")
+        self.repo_field_caption.configure(text="仓库目录")
+        self.branch_field_caption.configure(text="当前分支")
         self.hide_banner()
         self.branch_chip.pack_forget()
         self.resize_heading()
@@ -556,6 +571,32 @@ class SyncApp:
         self.target_path.set(f"{connection.site.rstrip('/')}/{storage}{folder}")
         self.zfile_value.set(f"/{storage}{folder}")
         self.connection_summary.set(f"{source}  ·  {connection.site}")
+        self.kind = project.kind
+        self.refresh_button.configure(
+            text="↻  刷新仓库" if self.kind == KIND_GIT else "↻  刷新文件夹",
+        )
+        if not self.busy:
+            self.upload_button.configure(text=self.upload_label())
+            self.pull_button.configure(text=self.pull_label())
+            self.upload_icon.layout()
+            self.pull_icon.layout()
+        if self.kind == KIND_FOLDER:
+            # 文件夹项目没有分支，配置区改为显示项目类型。
+            self.repo_field_caption.configure(text="文件夹目录")
+            self.branch_field_caption.configure(text="项目类型")
+            self.branch_text.set("普通文件夹")
+            try:
+                inspect_folder(project.path)
+            except (SyncError, OSError, ValueError) as error:
+                if update_status:
+                    self.set_status("当前文件夹不可同步", failed=True)
+                    self.write_log(str(error))
+                return
+            self.target_ready = True
+            if update_status:
+                self.set_status("本地文件夹 · ZFile 已连接", completed=True)
+            self.set_busy(self.busy)
+            return
         try:
             repo, branch = inspect_repository(project.path)
             if repo != Path(project.path):
@@ -565,6 +606,7 @@ class SyncApp:
                 self.set_status("当前仓库不可同步", failed=True)
                 self.write_log(str(error))
             return
+        self.target_ready = True
         self.branch = branch
         self.branch_text.set(branch)
         self.branch_chip.pack(side="left")
@@ -589,17 +631,18 @@ class SyncApp:
         self.project_button.state(("!disabled",) if can_edit and self.active_project() else ("disabled",))
         self.refresh_button.state(("!disabled",) if can_edit and self.active_project() else ("disabled",))
         self.clear_log_button.state(("!disabled",) if not busy else ("disabled",))
+        target_ready = can_edit and self.target_ready
         for button in (self.upload_button, self.pull_button):
-            button.state(("!disabled",) if can_edit and self.branch else ("disabled",))
+            button.state(("!disabled",) if target_ready else ("disabled",))
         # 禁用时按钮背景变浅灰，图标底色与文字颜色一起切换，避免残留彩色方块。
-        if can_edit and self.branch:
+        if target_ready:
             self.upload_icon.set_background(ACCENT, ACCENT_ACTIVE)
             self.pull_icon.set_background(PANEL, "#f5f4fc")
         else:
             self.upload_icon.set_background("#dcd9ea")
             self.pull_icon.set_background("#dcd9ea")
-        self.upload_icon.set_color("#ffffff" if can_edit and self.branch else "#9a95ab")
-        self.pull_icon.set_color(INK if can_edit and self.branch else "#9a95ab")
+        self.upload_icon.set_color("#ffffff" if target_ready else "#9a95ab")
+        self.pull_icon.set_color(INK if target_ready else "#9a95ab")
 
     def write_log(self, text="", *, reset=False, failed=False):
         """按所选项目保存本次打开期间的真实日志，切换项目时不混入别的仓库。"""
@@ -676,8 +719,9 @@ class SyncApp:
             foreground="#137a3d", font=self.section_font, anchor="w",
         ).pack(anchor="w")
         # 浮层只省略展示文本，完整项目和分支继续保留在同步日志中。
-        details = [ellipsize(f"项目：{project}", self.body_font, 360),
-                   ellipsize(f"分支：{branch}", self.body_font, 360)]
+        details = [ellipsize(f"项目：{project}", self.body_font, 360)]
+        if branch:
+            details.append(ellipsize(f"分支：{branch}", self.body_font, 360))
         if elapsed is not None:
             details.append(f"用时：{elapsed:.1f} 秒")
         tk.Label(
@@ -701,23 +745,28 @@ class SyncApp:
     def add_project(self):
         if not self.ready or self.busy:
             return
+        kind = self.choose_project_kind()
+        if kind is None:
+            return
         selected = filedialog.askdirectory(
-            parent=self.root, title="添加本地 Git 仓库", initialdir=str(Path.home()), mustexist=True,
+            parent=self.root,
+            title="添加本地 Git 仓库" if kind == KIND_GIT else "添加普通文件夹",
+            initialdir=str(Path.home()), mustexist=True,
         )
         if not selected:
             return
         try:
-            repo = find_repository(selected)
+            target = find_repository(selected) if kind == KIND_GIT else inspect_folder(selected)
         except (SyncError, OSError, ValueError) as error:
             self.set_status("添加项目失败", failed=True)
             self.write_log(str(error))
             return
 
         projects = self.settings.projects
-        stored = next((project for project in projects if Path(project.path) == repo), None)
+        stored = next((project for project in projects if Path(project.path) == target), None)
         if stored is None:
-            # 同名目录仍可添加，并用独立同步名称区分它们上传的 bundle。
-            base_name = default_project_name(repo)
+            # 同名目录仍可添加，并用独立同步名称区分它们上传的同步包。
+            base_name = default_project_name(target)
             names = {project.name.casefold() for project in projects}
             name = base_name
             index = 2
@@ -725,10 +774,48 @@ class SyncApp:
                 suffix = f"-{index}"
                 name = base_name[:64 - len(suffix)] + suffix
                 index += 1
-            stored = Project(path=str(repo), name=name)
+            stored = Project(path=str(target), name=name, kind=kind)
             projects = [*projects, stored]
         if self.save_project_choice(replace(self.settings, projects=projects, selected=stored.path)):
             self.project_list.focus_set()
+
+    def choose_project_kind(self):
+        """添加前先确定项目类型；取消或按 Esc 返回 None。"""
+        dialog = tk.Toplevel(self.root, background=BACKGROUND)
+        dialog.title("添加项目")
+        dialog.transient(self.root)
+        dialog.resizable(False, False)
+        panel = ttk.Frame(dialog, padding=(22, 18, 22, 16))
+        panel.grid()
+        panel.columnconfigure((0, 1), weight=1, uniform="kinds")
+        ttk.Label(panel, text="添加哪种项目？", font=self.section_font).grid(
+            row=0, column=0, columnspan=2, sticky="w",
+        )
+        ttk.Label(
+            panel, foreground=MUTED, justify="left", wraplength=460,
+            text="Git 仓库只同步已提交的代码；普通文件夹直接打包现有文件，两端各准备一个同名文件夹。",
+        ).grid(row=1, column=0, columnspan=2, sticky="w", pady=(8, 16))
+        chosen = []
+
+        def choose(kind):
+            chosen.append(kind)
+            dialog.destroy()
+
+        ttk.Button(panel, text="Git 仓库", style="Primary.TButton",
+                   command=lambda: choose(KIND_GIT)).grid(row=2, column=0, sticky="ew", padx=(0, 8))
+        ttk.Button(panel, text="普通文件夹", style="Pull.TButton",
+                   command=lambda: choose(KIND_FOLDER)).grid(row=2, column=1, sticky="ew", padx=(8, 0))
+        ttk.Button(panel, text="取消", style="Quiet.TButton", command=dialog.destroy).grid(
+            row=3, column=0, columnspan=2, sticky="e", pady=(12, 0),
+        )
+        dialog.bind("<Escape>", lambda event: dialog.destroy())
+        dialog.grab_set()
+        dialog.update_idletasks()
+        x = self.root.winfo_rootx() + max(0, (self.root.winfo_width() - dialog.winfo_width()) // 2)
+        y = self.root.winfo_rooty() + max(0, (self.root.winfo_height() - dialog.winfo_reqheight()) // 3)
+        dialog.geometry(f"+{x}+{y}")
+        dialog.wait_window()
+        return chosen[0] if chosen else None
 
     def select_project(self, path):
         if not self.ready or self.busy:
@@ -975,9 +1062,15 @@ class SyncApp:
         dialog.geometry(f"640x{height}+{x}+{y}")
         (project_entry if project else entries[0]).focus_set()
 
+    def upload_label(self):
+        return "上传文件夹" if self.kind == KIND_FOLDER else "上传本地提交"
+
+    def pull_label(self):
+        return "拉取对端文件夹" if self.kind == KIND_FOLDER else "拉取对端提交"
+
     def start(self, action):
         project = self.active_project()
-        if self.busy or not self.ready or not project or not self.branch:
+        if self.busy or not self.ready or not project or not self.target_ready:
             return
         self.dismiss_success_notice()
         self.hide_banner()
@@ -989,12 +1082,13 @@ class SyncApp:
         self.events = Queue()
         self.operation_started = perf_counter()
         self.set_busy(True)
-        self.upload_button.configure(text="正在上传…" if action == "upload" else "上传本地提交")
-        self.pull_button.configure(text="正在拉取…" if action == "pull" else "拉取对端提交")
+        self.upload_button.configure(text="正在上传…" if action == "upload" else self.upload_label())
+        self.pull_button.configure(text="正在拉取…" if action == "pull" else self.pull_label())
         self.upload_icon.layout()
         self.pull_icon.layout()
         self.set_status(f"正在{label}…")
-        self.write_log(f"开始{label}  {project.name} · {self.branch}")
+        detail = f"{project.name} · {self.branch}" if self.branch else project.name
+        self.write_log(f"开始{label}  {detail}")
         try:
             self.worker = SyncWorker(action, project, self.branch, connection)
             self.events = self.worker.events
@@ -1037,6 +1131,7 @@ class SyncApp:
                 project = self.active_project()
                 completed_project = project.name if project else "当前项目"
                 completed_branch = self.branch
+                completed_kind = self.kind
                 self.refresh_project()
                 elapsed = perf_counter() - self.operation_started if self.operation_started is not None else None
                 if event == "stopped":
@@ -1047,8 +1142,9 @@ class SyncApp:
                     result += f" · 用时 {elapsed:.1f} 秒"
                 self.write_log(result, failed=event == "error")
                 if event == "done":
-                    self.show_result_banner("success", result,
-                                            "上传仅包含已提交代码；两端使用相同的同步名称和分支。")
+                    caption = ("已按远端覆盖同名文件；本地其他文件保留。" if completed_kind == KIND_FOLDER
+                               else "上传仅包含已提交代码；两端使用相同的同步名称和分支。")
+                    self.show_result_banner("success", result, caption)
                 elif event == "error":
                     self.show_result_banner("error", result, "详细错误见下方同步日志。")
                 else:
@@ -1058,8 +1154,12 @@ class SyncApp:
                     self.worker = None
                 self.set_busy(False)
                 self.render_project_list()
-                self.upload_button.configure(text="重试上传" if event == "error" and label == "上传" else "上传本地提交")
-                self.pull_button.configure(text="重试拉取" if event == "error" and label == "拉取" else "拉取对端提交")
+                self.upload_button.configure(
+                    text="重试上传" if event == "error" and label == "上传" else self.upload_label(),
+                )
+                self.pull_button.configure(
+                    text="重试拉取" if event == "error" and label == "拉取" else self.pull_label(),
+                )
                 self.upload_icon.layout()
                 self.pull_icon.layout()
                 if self.closing:
