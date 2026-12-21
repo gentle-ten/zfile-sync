@@ -55,6 +55,22 @@ def branch_ref(branch, repository=None):
     return ref
 
 
+def list_local_branches(repository=None):
+    """列出本地分支名，供窗口搜索和切换；不包含远程跟踪分支。"""
+    result = run_git("for-each-ref", "--format=%(refname:short)", "refs/heads", repository=repository)
+    return [line for line in result.stdout.splitlines() if line]
+
+
+def checkout_local_branch(repository, branch):
+    """切换到已验证存在的本地分支；未提交改动冲突时由 Git 自己拒绝。"""
+    ref = f"refs/heads/{branch}"
+    if not branch or run_git("check-ref-format", ref, check=False, repository=repository).returncode:
+        raise SyncError("分支名称无效，请重新选择本地分支。")
+    if run_git("show-ref", "--verify", "--quiet", ref, check=False, repository=repository).returncode:
+        raise SyncError(f"本地分支「{branch}」已不存在，请刷新后重新选择。")
+    run_git("checkout", branch, repository=repository)
+
+
 def create_bundle(path, ref, repository=None):
     """打包指定分支中可达的已提交历史，避免把其他引用一并传出。"""
     shallow = run_git("rev-parse", "--is-shallow-repository", repository=repository).stdout.strip()

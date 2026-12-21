@@ -14,7 +14,7 @@ from time import monotonic, sleep
 
 sys.dont_write_bytecode = True
 
-from bundle_git import SyncError
+from bundle_git import SyncError, checkout_local_branch
 from desktop_settings import Connection, CredentialStore
 from desktop_sync import run_sync
 
@@ -123,6 +123,14 @@ def main():
     try:
         payload = json.load(sys.stdin)
         connection = Connection(**payload.pop("connection"))
+        if payload.get("action") == "switch":
+            if payload.get("kind") != "git":
+                raise SyncError("只有 Git 仓库项目可以切换分支。")
+            emit("progress", f"正在切换到分支 {payload['branch']}…")
+            checkout_local_branch(Path(payload["repository"]), payload["branch"])
+            emit("progress", f"已切换到分支 {payload['branch']}。")
+            emit("done")
+            return 0
         credentials = CredentialStore()
         password, folder_password = credentials.read(connection)
         token = credentials.read_token(connection)

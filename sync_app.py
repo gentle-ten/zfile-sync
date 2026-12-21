@@ -12,7 +12,7 @@ from tkinter import filedialog, font, ttk
 
 sys.dont_write_bytecode = True
 
-from bundle_git import SyncError
+from bundle_git import SyncError, list_local_branches
 from desktop_settings import AppSettings, Connection, CredentialStore, Project, SettingsStore
 from desktop_sync import default_project_name, find_repository, inspect_folder, inspect_repository
 from desktop_worker import SyncWorker
@@ -86,6 +86,15 @@ class SyncApp:
         self.target_display = tk.StringVar(root)
         self.zfile_value = tk.StringVar(root)
         self.connection_summary = tk.StringVar(root)
+        self.branch_menu = None
+        self.branch_menu_anchor = None
+        self.branch_menu_buttons = []
+        self.branch_menu_branches = []
+        self.branch_menu_canvas = None
+        self.branch_menu_inner = None
+        self.branch_menu_search = None
+        self.branch_menu_active = 0
+        self.branch_menu_root_size = None
 
         root.title("ZFile 代码同步")
         root.geometry("1180x820")
@@ -102,6 +111,9 @@ class SyncApp:
             root.createcommand("tk::mac::Quit", self.close)
         self.configure_styles()
         self.build()
+        root.bind("<Button-1>", self.on_root_click, add="+")
+        root.bind("<Configure>", self.on_root_configure, add="+")
+        root.bind("<Escape>", self.on_root_escape, add="+")
         self.project_query.trace_add("write", lambda *args: (self.render_project_list(), self.update_search_hint()))
         self.set_busy(False)
         root.after_idle(self.restore_settings)
@@ -179,6 +191,8 @@ class SyncApp:
              (FIELD_FILL, FIELD_FILL), "#c4bfd0", ACCENT),
             ("Stop.TButton", "#fdecec", "#f0c6c6", ERROR, "#f9dcdc", BACKGROUND, self.body_font,
              None, "#c9a2a2", "#e08e8e"),
+            ("BranchRow.TButton", PANEL, PANEL, INK, TINT, PANEL, self.body_font,
+             (PANEL, PANEL), "#b3aec2", ACCENT),
         ):
             self.button_images.extend(button_style(
                 style, self.root, name, fill=fill, border=edge, foreground=text_color,
@@ -194,6 +208,7 @@ class SyncApp:
         style.configure("FieldLink.TButton", padding=(2, 0))
         style.configure("Nav.TButton", anchor="w", padding=(12, 6))
         style.configure("Side.TButton", anchor="w", padding=(10, 5))
+        style.configure("BranchRow.TButton", anchor="w", padding=(8, 5))
         for name in ("Project.TButton", "SelectedProject.TButton"):
             style.configure(name, anchor="w", padding=(8, 5))
         for name, backdrop, fill, edge, text_color, focus, pad in (
@@ -347,11 +362,19 @@ class SyncApp:
                                         padding=(10, 5), radius=9)
         chip_row = tk.Frame(self.branch_chip.content, background=TINT)
         chip_row.pack()
-        vector_icon(chip_row, 15, background=TINT, kind="branch", color=ACCENT).pack(side="left", padx=(0, 6))
+        chip_icon = vector_icon(chip_row, 15, background=TINT, kind="branch", color=ACCENT)
+        chip_icon.pack(side="left", padx=(0, 6))
         branch_label = tk.Label(chip_row, textvariable=self.branch_display, background=TINT, foreground=ACCENT_DEEP,
                                 font=self.body_font)
         branch_label.pack(side="left")
-        attach_tooltip(branch_label, lambda: self.branch_text.get(), typeface=self.body_font)
+        chip_chevron = vector_icon(chip_row, 13, background=TINT, kind="chevron-down", color=ACCENT)
+        chip_chevron.pack(side="left", padx=(5, 0))
+        attach_tooltip(branch_label, lambda: f"{self.branch_text.get()}\n点击切换本地分支", typeface=self.body_font)
+        # 标题右侧的分支胶囊同样直接展开下拉列表，与配置卡中的当前分支字段一致。
+        for widget in (self.branch_chip, self.branch_chip.surface, self.branch_chip.content, chip_row,
+                       chip_icon, branch_label, chip_chevron):
+            widget.configure(cursor="hand2")
+            widget.bind("<Button-1>", lambda event: self.choose_branch(self.branch_chip), add="+")
         self.branch_chip.pack_forget()
         heading.bind("<Configure>", self.resize_heading)
 
@@ -370,8 +393,14 @@ class SyncApp:
                                        copy_button=True)
         self.repo_field_caption = repo_holder.caption
         repo_holder.grid(row=0, column=0, sticky="ew", padx=(0, 16))
-        branch_holder = self._make_field(fields, "当前分支", self.branch_display, self.branch_text)
+        branch_holder = self._make_field(
+            fields, "当前分支", self.branch_display, self.branch_text,
+            action=("chevron-down", "切换本地分支", self.choose_branch),
+        )
         self.branch_field_caption = branch_holder.caption
+        self.branch_action = branch_holder.action
+        self.branch_field_box = branch_holder.box
+        self.branch_field_value = branch_holder.value
         branch_holder.grid(row=0, column=1, sticky="ew", padx=(16, 0))
         name_holder = self._make_field(fields, "同步名称", self.sync_display, self.sync_name)
         name_holder.grid(row=1, column=0, sticky="ew", padx=(0, 16), pady=(14, 0))
@@ -448,7 +477,8 @@ class SyncApp:
         self.log.configure(yscrollcommand=scroll.set)
         self.write_log(reset=True)
 
-    def _make_field(self, parent, label_text, variable, source, *, tooltip_getter=None, copy_button=False):
+    def _make_field(self, parent, label_text, variable, source, *, tooltip_getter=None, copy_button=False,
+                    action=None):
         """只读配置字段：跟随数据变量刷新，值按宽度省略，完整内容由工具提示展示。"""
         holder = tk.Frame(parent, background=PANEL)
         caption = ttk.Label(holder, text=label_text, style="CardCaption.TLabel")
@@ -457,10 +487,12 @@ class SyncApp:
         holder.caption = caption
         box = RoundedPanel(holder, background=PANEL, fill=FIELD_FILL, border="#f1eff7", padding=(10, 6), radius=8)
         box.pack(fill="x", pady=(6, 0))
+        holder.box = box
         content = box.content
         content.columnconfigure(0, weight=1)
         value = ttk.Label(content, textvariable=variable, style="Field.TLabel", width=1, anchor="w")
         value.grid(row=0, column=0, sticky="ew")
+        holder.value = value
         attach_tooltip(value, tooltip_getter or source.get, typeface=self.body_font)
 
         def fit(event=None):
@@ -477,6 +509,17 @@ class SyncApp:
             ButtonIcon(copy, "copy", size=15, color=MUTED, font=self.body_font,
                        bg=FIELD_FILL, hover_bg=TINT, gap=0, padx=2)
             attach_tooltip(copy, lambda: "复制仓库路径", typeface=self.small_font)
+        if action is not None:
+            icon_kind, tip, command = action
+            button = ttk.Button(content, text=" ", width=0, style="FieldLink.TButton", command=command)
+            button.grid(row=0, column=1, sticky="e", padx=(6, 0))
+            ButtonIcon(button, icon_kind, size=15, color=ACCENT, font=self.body_font,
+                       bg=FIELD_FILL, hover_bg=TINT, gap=0, padx=2)
+            attach_tooltip(button, lambda: tip, typeface=self.small_font)
+            # 点击值本身也能打开切换入口，避免用户只注意到文字不可编辑。
+            value.configure(cursor="hand2")
+            value.bind("<Button-1>", lambda event: command(), add="+")
+            holder.action = button
         return holder
 
     def copy_repo_path(self):
@@ -538,6 +581,7 @@ class SyncApp:
 
     def refresh_project(self, *, update_status=True):
         project = self.active_project()
+        self.close_branch_menu()
         self.branch = ""
         self.kind = KIND_GIT
         self.target_ready = False
@@ -572,6 +616,10 @@ class SyncApp:
         self.zfile_value.set(f"/{storage}{folder}")
         self.connection_summary.set(f"{source}  ·  {connection.site}")
         self.kind = project.kind
+        if self.kind == KIND_GIT:
+            self.branch_action.grid()
+        else:
+            self.branch_action.grid_remove()
         self.refresh_button.configure(
             text="↻  刷新仓库" if self.kind == KIND_GIT else "↻  刷新文件夹",
         )
@@ -618,6 +666,7 @@ class SyncApp:
     def set_busy(self, busy):
         self.busy = busy
         if busy:
+            self.close_branch_menu()
             if self.branch_chip.winfo_manager():
                 self.stop_button.pack(side="left", before=self.branch_chip, padx=(0, 10))
             else:
@@ -630,6 +679,7 @@ class SyncApp:
             widget.state(("!disabled",) if can_edit else ("disabled",))
         self.project_button.state(("!disabled",) if can_edit and self.active_project() else ("disabled",))
         self.refresh_button.state(("!disabled",) if can_edit and self.active_project() else ("disabled",))
+        self.branch_action.state(("!disabled",) if can_edit and self.kind == KIND_GIT else ("disabled",))
         self.clear_log_button.state(("!disabled",) if not busy else ("disabled",))
         target_ready = can_edit and self.target_ready
         for button in (self.upload_button, self.pull_button):
@@ -816,6 +866,321 @@ class SyncApp:
         dialog.geometry(f"+{x}+{y}")
         dialog.wait_window()
         return chosen[0] if chosen else None
+
+    def choose_branch(self, anchor=None):
+        """在触发位置下方展开本地分支下拉列表，点选即由后台进程执行 git checkout。"""
+        project = self.active_project()
+        if not self.ready or self.busy or not project or project.kind != KIND_GIT:
+            return
+        anchor = self.branch_field_box if anchor is None else anchor
+        if self.branch_menu is not None:
+            same_anchor = self.branch_menu_anchor is anchor
+            self.close_branch_menu()
+            if same_anchor:
+                return
+        try:
+            branches = list_local_branches(project.path)
+        except (SyncError, OSError, ValueError) as error:
+            self.set_status("读取本地分支失败", failed=True)
+            self.write_log(str(error))
+            return
+        if not branches:
+            self.set_status("没有可切换的本地分支", failed=True)
+            self.write_log("仓库中还没有本地分支，请先在 Git 中创建分支。")
+            return
+        self.open_branch_menu(anchor, branches)
+
+    def open_branch_menu(self, anchor, branches):
+        """贴着触发控件展开：顶部搜索框实时筛选，当前分支打勾，点选或回车切换。"""
+        menu_padding, row_gap, max_visible = 8, 2, 8
+        overflowing = len(branches) > max_visible
+        scroll_width = 11 if overflowing else 0
+        # 每行固定占用：左内边距 8 + 分支图标 15 + 间距 6 + 右侧勾选预留 20 + 右内边距 10。
+        fixed_width = 59
+        width_cap = 440
+        cap_text = width_cap - 2 * menu_padding - scroll_width - fixed_width
+        widest = max(self.body_font.measure(ellipsize(branch, self.body_font, cap_text)) for branch in branches)
+        needed = 2 * menu_padding + scroll_width + fixed_width + widest
+        anchor_width = anchor.winfo_width() if anchor is not None and anchor.winfo_exists() else 0
+        menu_width = max(220, min(width_cap, max(needed, anchor_width if anchor_width > 1 else 0)))
+        text_width = menu_width - 2 * menu_padding - scroll_width - fixed_width
+
+        panel = RoundedPanel(self.root, background=BACKGROUND, fill=PANEL, border=TINT_BORDER,
+                             padding=menu_padding, radius=12)
+        content = panel.content
+        content.columnconfigure(0, weight=1)
+        content.rowconfigure(1, weight=1)
+
+        query = tk.StringVar(panel)
+        search = ttk.Entry(content, textvariable=query, width=1, style="Field.TEntry")
+        search.grid(row=0, column=0, sticky="ew", pady=(0, 8))
+        # 占位提示只覆盖显示，不写入搜索变量，和侧栏项目搜索保持一致。
+        hint = tk.Label(search, text="搜索本地分支…", background=FIELD_FILL, foreground=SEARCH_HINT,
+                        font=self.body_font)
+        hint.bind("<Button-1>", lambda event: search.focus_set())
+
+        def update_hint(*args):
+            if query.get() or search.focus_get() is search:
+                hint.place_forget()
+            else:
+                hint.place(x=9, rely=0.5, anchor="w")
+
+        search.bind("<FocusIn>", update_hint, add="+")
+        search.bind("<FocusOut>", update_hint, add="+")
+
+        holder = tk.Frame(content, background=PANEL)
+        holder.grid(row=1, column=0, sticky="nsew")
+        holder.columnconfigure(0, weight=1)
+        holder.rowconfigure(0, weight=1)
+        canvas = tk.Canvas(holder, background=PANEL, highlightthickness=0, takefocus=False, width=1, height=1)
+        canvas.grid(row=0, column=0, sticky="nsew")
+        inner = tk.Frame(canvas, background=PANEL)
+        inner.columnconfigure(0, weight=1)
+        window = canvas.create_window(0, 0, window=inner, anchor="nw")
+        scroll = None
+
+        def sync_scroll(event=None):
+            if not canvas.winfo_exists():
+                return
+            canvas.configure(scrollregion=canvas.bbox("all"))
+            canvas.yview_moveto(0.0)
+            # 内容或面板高度变化后主动同步一次，筛选后不会残留旧滚动条滑块。
+            if scroll is not None:
+                scroll.set(*canvas.yview())
+
+        inner.bind("<Configure>", sync_scroll)
+        canvas.bind("<Configure>", lambda event: canvas.itemconfigure(window, width=event.width))
+        if overflowing:
+            scroll = ScrollThumb(holder, background=PANEL, thumb="#d8d2ea", active="#bdb3dd",
+                                 command=canvas.yview, width=7)
+            scroll.grid(row=0, column=1, sticky="ns", padx=(4, 0))
+            canvas.configure(yscrollcommand=scroll.set)
+        empty_label = ttk.Label(inner, text="没有匹配的分支。", style="CardCaption.TLabel")
+
+        buttons = []
+        visible = []
+        self.branch_menu = panel
+        self.branch_menu_anchor = anchor
+        self.branch_menu_canvas = canvas
+        self.branch_menu_inner = inner
+        self.branch_menu_search = search
+        self.branch_menu_buttons = buttons
+        self.branch_menu_branches = visible
+        layout = {}
+
+        def rebuild(*args):
+            wanted = query.get().strip().casefold()
+            filtered = [branch for branch in branches if not wanted or wanted in branch.casefold()]
+            for button in buttons:
+                button.destroy()
+            buttons.clear()
+            visible[:] = filtered
+            if filtered:
+                empty_label.grid_remove()
+            else:
+                empty_label.grid(row=0, column=0, sticky="w", padx=8, pady=6)
+            for index, branch in enumerate(filtered):
+                current = branch == self.branch
+                label_text = ellipsize(branch, self.body_font, text_width)
+                button = ttk.Button(
+                    inner, text=label_text, width=1, style="BranchRow.TButton",
+                    command=lambda value=branch: self.pick_branch(value),
+                )
+                button.grid(row=index, column=0, sticky="ew", pady=(0, row_gap))
+                ButtonIcon(
+                    button, "branch", size=15, color=ACCENT if current else MUTED, font=self.body_font,
+                    bg=PANEL, hover_bg=TINT, gap=6, padx=8, anchor="w",
+                )
+                if current:
+                    check = tk.Label(button, text="✓", background=PANEL, foreground=ACCENT, font=self.body_font)
+                    check.place(relx=1.0, x=-10, rely=0.5, anchor="e")
+                    button.bind("<Enter>", lambda event, label=check: label.configure(background=TINT), add="+")
+                    button.bind("<Leave>", lambda event, label=check: label.configure(background=PANEL), add="+")
+                if label_text != branch:
+                    attach_tooltip(button, lambda value=branch: value, typeface=self.body_font)
+                button.bind("<Up>", lambda event, item=index: (
+                    self.move_branch_menu(item - 1) if item else self.focus_branch_search()
+                ))
+                button.bind("<Down>", lambda event, item=index: self.move_branch_menu(item + 1))
+                button.bind("<Home>", lambda event: self.move_branch_menu(0))
+                button.bind("<End>", lambda event: self.move_branch_menu(len(visible) - 1))
+                button.bind("<Return>", lambda event, value=branch: self.pick_branch(value))
+                button.bind("<Escape>", self.dismiss_branch_menu)
+                button.bind("<MouseWheel>", self.scroll_branch_menu)
+                buttons.append(button)
+            # 未输入关键词时默认停在当前分支；有筛选时停在第一条匹配上。
+            self.branch_menu_active = (
+                filtered.index(self.branch) if not wanted and self.branch in filtered else 0
+            )
+            canvas.yview_moveto(0)
+            if layout:
+                rows = max(1, min(len(filtered), max_visible))
+                panel.place_configure(height=layout["height_for"](rows))
+            # 筛选后内容或面板高度变化，等布局稳定再重算滚动区域，避免残留旧滑块。
+            panel.after_idle(sync_scroll)
+
+        def focus_active_row(event=None):
+            if buttons:
+                index = min(self.branch_menu_active, len(buttons) - 1)
+                buttons[index].focus_set()
+                self.reveal_branch_row(index)
+            return "break"
+
+        def pick_active(event=None):
+            if visible and 0 <= self.branch_menu_active < len(visible):
+                self.pick_branch(visible[self.branch_menu_active])
+            return "break"
+
+        search.bind("<Down>", focus_active_row)
+        search.bind("<Return>", pick_active)
+        search.bind("<Escape>", self.dismiss_branch_menu)
+        canvas.bind("<MouseWheel>", self.scroll_branch_menu)
+        inner.bind("<MouseWheel>", self.scroll_branch_menu)
+
+        rebuild()
+        self.root.update_idletasks()
+        row_height = buttons[0].winfo_reqheight() if buttons else 0
+        if row_height <= 1:
+            row_height = self.body_font.metrics("linespace") + 12
+        search_height = search.winfo_reqheight()
+        if search_height <= 1:
+            search_height = self.body_font.metrics("linespace") + 12
+
+        def height_for(rows):
+            # 每行按钮都带底部 row_gap，内容高度与面板高度对齐后筛选结果才不会多出 2 像素滚动条。
+            return 2 * menu_padding + search_height + 8 + rows * (row_height + row_gap)
+
+        layout["height_for"] = height_for
+        menu_height = height_for(min(len(branches), max_visible))
+
+        root_width = max(self.root.winfo_width(), menu_width + 24)
+        root_height = max(self.root.winfo_height(), menu_height + 24)
+        if anchor is not None and anchor.winfo_exists():
+            ax = anchor.winfo_rootx() - self.root.winfo_rootx()
+            ay = anchor.winfo_rooty() - self.root.winfo_rooty()
+            aw, ah = anchor.winfo_width(), anchor.winfo_height()
+        else:
+            ax, ay, aw, ah = 16, 16, 0, 0
+        # 标题右侧的胶囊右对齐展开，配置卡字段左对齐展开；超出窗口时向另一侧翻折并夹在边界内。
+        x = ax + aw - menu_width if anchor is self.branch_chip else ax
+        x = max(12, min(x, root_width - menu_width - 12))
+        y = ay + ah + 6
+        if y + menu_height > root_height - 12:
+            above = ay - menu_height - 6
+            y = above if above >= 12 else max(12, root_height - menu_height - 12)
+        panel.place(x=x, y=y, width=menu_width, height=menu_height)
+        panel.lift()
+        # 只记录展开时的窗口尺寸：焦点切换等触发的同名事件不应把菜单收起。
+        self.branch_menu_root_size = (self.root.winfo_width(), self.root.winfo_height())
+        query.trace_add("write", rebuild)
+        update_hint()
+        search.focus_set()
+        self.reveal_branch_row(self.branch_menu_active)
+
+    def close_branch_menu(self):
+        """收起分支下拉列表并解除引用；调用方负责把焦点还给触发入口。"""
+        menu, self.branch_menu = self.branch_menu, None
+        self.branch_menu_anchor = None
+        self.branch_menu_buttons = []
+        self.branch_menu_branches = []
+        self.branch_menu_canvas = None
+        self.branch_menu_inner = None
+        self.branch_menu_search = None
+        self.branch_menu_root_size = None
+        if menu is not None:
+            menu.destroy()
+
+    def focus_branch_search(self):
+        search = self.branch_menu_search
+        if search is not None and search.winfo_exists():
+            search.focus_set()
+        return "break"
+
+    def focus_branch_trigger(self):
+        if self.branch_action.winfo_exists() and not self.busy:
+            self.branch_action.focus_set()
+
+    def pick_branch(self, branch):
+        """点选分支：与当前分支相同则仅收起，否则交给后台进程执行 checkout。"""
+        if self.branch_menu is None:
+            return
+        self.close_branch_menu()
+        if branch != self.branch:
+            self.switch_branch(branch)
+        else:
+            self.focus_branch_trigger()
+
+    def dismiss_branch_menu(self, event=None):
+        self.close_branch_menu()
+        self.focus_branch_trigger()
+        return "break"
+
+    def move_branch_menu(self, index):
+        """方向键在分支行之间移动焦点，列表较长时把目标行滚入可见区域。"""
+        if self.branch_menu is None or not self.branch_menu_buttons:
+            return "break"
+        index = max(0, min(len(self.branch_menu_buttons) - 1, index))
+        self.branch_menu_active = index
+        self.branch_menu_buttons[index].focus_set()
+        self.reveal_branch_row(index)
+        return "break"
+
+    def reveal_branch_row(self, index):
+        canvas, inner = self.branch_menu_canvas, self.branch_menu_inner
+        if canvas is None or inner is None or not canvas.winfo_exists():
+            return
+        buttons = self.branch_menu_buttons
+        if index < 0 or index >= len(buttons):
+            return
+        canvas.update_idletasks()
+        height, total = canvas.winfo_height(), inner.winfo_height()
+        if height <= 1 or total <= height:
+            return
+        top = canvas.canvasy(0)
+        y = buttons[index].winfo_y()
+        bottom = y + buttons[index].winfo_height()
+        if y < top:
+            canvas.yview_moveto(max(0.0, y / total))
+        elif bottom > top + height:
+            canvas.yview_moveto(max(0.0, (bottom - height) / total))
+
+    def scroll_branch_menu(self, event):
+        canvas, inner = self.branch_menu_canvas, self.branch_menu_inner
+        if canvas is not None and inner is not None and canvas.winfo_exists():
+            if inner.winfo_height() > canvas.winfo_height() and event.delta:
+                canvas.yview_scroll(-1 if event.delta > 0 else 1, "units")
+        return "break"
+
+    def _descends_from(self, widget, ancestor):
+        while widget is not None:
+            if widget is ancestor:
+                return True
+            widget = getattr(widget, "master", None)
+        return False
+
+    def on_root_click(self, event):
+        """点击下拉面板及分支入口以外的区域时收起列表，入口本身的点击由开关逻辑处理。"""
+        if self.branch_menu is None or event.widget is None:
+            return
+        if self._descends_from(event.widget, self.branch_menu):
+            return
+        for trigger in (self.branch_field_box, self.branch_chip):
+            if trigger is not None and trigger.winfo_exists() and self._descends_from(event.widget, trigger):
+                return
+        self.close_branch_menu()
+
+    def on_root_configure(self, event):
+        if event.widget is not self.root or self.branch_menu is None:
+            return
+        size = (self.root.winfo_width(), self.root.winfo_height())
+        if size != self.branch_menu_root_size:
+            self.close_branch_menu()
+
+    def on_root_escape(self, event):
+        if self.branch_menu is not None:
+            self.close_branch_menu()
+            self.focus_branch_trigger()
+            return "break"
 
     def select_project(self, path):
         if not self.ready or self.busy:
@@ -1062,6 +1427,32 @@ class SyncApp:
         dialog.geometry(f"640x{height}+{x}+{y}")
         (project_entry if project else entries[0]).focus_set()
 
+    def switch_branch(self, branch):
+        """在后台进程执行 git checkout，不阻塞窗口，完成后刷新项目状态。"""
+        project = self.active_project()
+        if (
+            self.busy or not self.ready or not project or project.kind != KIND_GIT
+            or not branch or branch == self.branch
+        ):
+            return
+        connection = project.connection or self.settings.default
+        label = "切换分支"
+        self.dismiss_success_notice()
+        self.hide_banner()
+        self.stopping = False
+        self.closing = False
+        self.events = Queue()
+        self.operation_started = perf_counter()
+        self.set_busy(True)
+        self.set_status(f"正在切换到 {branch}…")
+        self.write_log(f"开始切换分支  {project.name} · {branch}")
+        try:
+            self.worker = SyncWorker("switch", project, branch, connection)
+            self.events = self.worker.events
+        except (OSError, ValueError):
+            self.events.put(("error", "无法启动同步进程，请点击重试。"))
+        self.root.after(100, self.poll_results, label)
+
     def upload_label(self):
         return "上传文件夹" if self.kind == KIND_FOLDER else "上传本地提交"
 
@@ -1133,6 +1524,9 @@ class SyncApp:
                 completed_branch = self.branch
                 completed_kind = self.kind
                 self.refresh_project()
+                if label == "切换分支" and event == "done":
+                    # 切换成功后刷新得到的是新分支，提醒与横幅按新分支展示。
+                    completed_branch = self.branch
                 elapsed = perf_counter() - self.operation_started if self.operation_started is not None else None
                 if event == "stopped":
                     result = f"{label}已停止"
@@ -1142,13 +1536,19 @@ class SyncApp:
                     result += f" · 用时 {elapsed:.1f} 秒"
                 self.write_log(result, failed=event == "error")
                 if event == "done":
-                    caption = ("已按远端覆盖同名文件；本地其他文件保留。" if completed_kind == KIND_FOLDER
-                               else "上传仅包含已提交代码；两端使用相同的同步名称和分支。")
+                    if label == "切换分支":
+                        caption = f"已执行 git checkout {completed_branch}；上传和拉取使用这个分支。"
+                    elif completed_kind == KIND_FOLDER:
+                        caption = "已按远端覆盖同名文件；本地其他文件保留。"
+                    else:
+                        caption = "上传仅包含已提交代码；两端使用相同的同步名称和分支。"
                     self.show_result_banner("success", result, caption)
                 elif event == "error":
                     self.show_result_banner("error", result, "详细错误见下方同步日志。")
                 else:
-                    self.show_result_banner("stopped", result, "已终止本次同步；重新操作前请确认仓库状态。")
+                    caption = ("已终止本次分支切换；请确认仓库状态。" if label == "切换分支"
+                               else "已终止本次同步；重新操作前请确认仓库状态。")
+                    self.show_result_banner("stopped", result, caption)
                 if self.worker is not None:
                     self.worker.cleanup()
                     self.worker = None
