@@ -14,7 +14,7 @@
 
 - 技术栈：Python 3.9+、Tkinter、系统 Git，Python 运行代码仅使用标准库；Windows 原生启动器只调用系统 Win32 API。
 - Mac 和 Windows 使用根目录同一套 `.py` 源码。Mac 通过 `.app` 启动，本机旧 `.command` 文件是指向该应用的 Finder 快捷方式，不是 Shell 脚本；Windows 默认双击 `ZFile 代码同步.exe`，`Start Git Sync.cmd` 仅作诊断备用。Mac 命令行备用脚本为 `Start Git Sync.sh`。
-- Windows EXE 源码为 `windows_launcher.c`，仅修改原生启动器时使用 `build_windows_launcher.py` 和 Zig 重建。日常修改共用 Python 源码后只校验当前文件夹，不需要编译器；Windows 专用运行文件列在 `build_packages.py` 的 `WINDOWS_FILES` 中。
+- Windows EXE 源码为 `windows_launcher.c`，仅修改原生启动器时使用 `build_windows_launcher.py` 和 Zig 重建。Mac 启动器源码为 `mac_launcher.c`，仅修改它时用 `build_macos_launcher.py` 和系统 clang（macOS 26+ SDK）重建；它把 Python/Tk 嵌入本进程，窗口外观才随 macOS 版本更新。日常修改共用 Python 源码后只校验当前文件夹，不需要编译器；Windows 专用运行文件列在 `build_packages.py` 的 `WINDOWS_FILES` 中。
 - 窗口在 `sync_app.py`，界面组件在 `desktop_widgets.py`。
 - 本机设置和系统凭据在 `desktop_settings.py`，同步编排在 `desktop_sync.py`。
 - Git 历史操作在 `bundle_git.py`，包选择与传输在 `sync_bundle.py`，普通文件夹打包与覆盖同步在 `folder_sync.py`，ZFile 接口在 `zfile.py`。

@@ -19,7 +19,8 @@ from desktop_worker import SyncWorker
 from sync_bundle import KIND_FOLDER, KIND_GIT
 from desktop_widgets import (
     ButtonIcon, CheckItem, PasswordEntry, ProjectList, RoundedPanel, ScrollThumb,
-    ToggleSwitch, attach_tooltip, button_style, ellipsize, entry_style, vector_icon,
+    ToggleSwitch, adopt_macos_window_chrome, attach_tooltip, button_style, ellipsize,
+    entry_style, vector_icon,
 )
 
 
@@ -106,6 +107,11 @@ class SyncApp:
         self.app_icon = tk.PhotoImage(file=str(Path(__file__).resolve().parent / "assets" / "app-icon.png"))
         # 同时设置运行中的 Dock／任务栏图标，避免 Python 的默认空白图标。
         root.iconphoto(True, self.app_icon)
+        # macOS 让内容延伸到交通灯下方，窗口高度补回被标题栏占用的部分。
+        self.titlebar_offset = adopt_macos_window_chrome(root, hide_title=True)
+        if self.titlebar_offset:
+            root.geometry(f"1180x{820 + self.titlebar_offset}")
+            root.minsize(900, 720 + self.titlebar_offset)
         root.protocol("WM_DELETE_WINDOW", self.close)
         root.bind("<Control-o>", lambda event: self.add_project())
         if sys.platform == "darwin":
@@ -237,7 +243,8 @@ class SyncApp:
         self.build_project_panel()
 
     def build_sidebar(self):
-        sidebar = ttk.Frame(self.root, style="Side.TFrame", padding=(14, 20), width=232)
+        sidebar = ttk.Frame(self.root, style="Side.TFrame",
+                            padding=(14, 20 + self.titlebar_offset), width=232)
         sidebar.grid(row=0, column=0, sticky="ns")
         sidebar.grid_propagate(False)
         sidebar.columnconfigure(0, weight=1)
@@ -328,7 +335,7 @@ class SyncApp:
         self.project_list.focus_set()
 
     def build_project_panel(self):
-        layout = ttk.Frame(self.root, padding=(28, 18))
+        layout = ttk.Frame(self.root, padding=(28, 18 + self.titlebar_offset))
         layout.grid(row=0, column=2, sticky="nsew")
         layout.columnconfigure(0, weight=1)
         layout.rowconfigure(5, weight=1)
@@ -842,7 +849,8 @@ class SyncApp:
         dialog.title("添加项目")
         dialog.transient(self.root)
         dialog.resizable(False, False)
-        panel = ttk.Frame(dialog, padding=(22, 18, 22, 16))
+        offset = adopt_macos_window_chrome(dialog)
+        panel = ttk.Frame(dialog, padding=(22, 18 + offset, 22, 16))
         panel.grid()
         panel.columnconfigure((0, 1), weight=1, uniform="kinds")
         ttk.Label(panel, text="添加哪种项目？", font=self.section_font).grid(
@@ -1246,7 +1254,8 @@ class SyncApp:
         dialog.transient(self.root)
         dialog.resizable(True, False)
         dialog.columnconfigure(0, weight=1)
-        panel = ttk.Frame(dialog, padding=(22, 18, 22, 16))
+        offset = adopt_macos_window_chrome(dialog)
+        panel = ttk.Frame(dialog, padding=(22, 18 + offset, 22, 16))
         panel.grid(row=0, column=0, sticky="nsew")
         panel.columnconfigure(0, weight=1)
         project_name = tk.StringVar(dialog, project.name if project else "")

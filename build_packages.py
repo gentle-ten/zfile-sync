@@ -12,6 +12,9 @@ RUNTIME_FILES = (
     "sync_app.py", "desktop_widgets.py", "desktop_sync.py", "desktop_settings.py", "desktop_worker.py",
     "bundle_git.py", "sync_bundle.py", "folder_sync.py", "zfile.py", "upload.py", "import.py",
 )
+MAC_SOURCE_FILES = ("mac_launcher.c", "build_macos_launcher.py")
+# 原生 Mach-O 魔数；启动器必须是编译出的程序，SDK 与架构由构建脚本负责。
+MACHO_MAGIC = (b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\xca\xfe\xba\xbe", b"\xca\xfe\xba\xbf")
 APP_NAME = "ZFile 代码同步.app"
 MAC_FILES = (
     f"{APP_NAME}/Contents/Info.plist",
@@ -38,7 +41,8 @@ def validate_windows_launcher(data):
 
 def collect_files(root):
     """检查共用源码、资源和两个系统的启动入口，不生成或覆盖运行副本。"""
-    names = (*RUNTIME_FILES, *ASSET_FILES, *MAC_FILES, *WINDOWS_FILES, "docs/使用说明.md")
+    names = (*RUNTIME_FILES, *MAC_SOURCE_FILES, *ASSET_FILES, *MAC_FILES, *WINDOWS_FILES,
+             "docs/使用说明.md")
     files = {}
     for name in names:
         path = root / name
@@ -58,6 +62,8 @@ def collect_files(root):
         raise ValueError("Mac 应用内存在另一份运行源码。两个系统应共用根目录源码，请先核对文件。")
     if os.name != "nt" and not (root / MAC_FILES[1]).stat().st_mode & 0o111:
         raise ValueError("Mac 启动器缺少执行权限。")
+    if not files[MAC_FILES[1]].startswith(MACHO_MAGIC):
+        raise ValueError("Mac 启动器必须是原生 Mach-O 程序，请运行 build_macos_launcher.py 重建。")
     command = files[WINDOWS_FILES[1]]
     if b"\r\n" not in command or b"\n" in command.replace(b"\r\n", b""):
         raise ValueError("Windows 诊断脚本应使用 CRLF 换行。")
