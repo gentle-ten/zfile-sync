@@ -7,7 +7,6 @@ import platform
 import sys
 import tkinter as tk
 from functools import lru_cache
-from pathlib import Path
 from tkinter import font as tkfont, ttk
 
 
@@ -24,6 +23,10 @@ class _NSRect(ctypes.Structure):
         ("width", ctypes.c_double),
         ("height", ctypes.c_double),
     )
+
+
+class _NSPoint(ctypes.Structure):
+    _fields_ = (("x", ctypes.c_double), ("y", ctypes.c_double))
 
 
 def _objc():
@@ -670,10 +673,45 @@ def _gradient_tile(master, size, radius, start, end, background):
     return photo
 
 
+class _BrandCanvas(IconCanvas):
+    """Mac 上以原生渐变和路径绘制品牌标志，缩放时不放大位图。"""
+
+    def __init__(self, parent, size, background, start, end):
+        self.brand_colors = (start, end)
+        self.brand_radius = round(size * 0.24)
+        super().__init__(parent, width=size, height=size, background=background,
+                         highlightthickness=0, takefocus=False)
+
+    def _paint_item(self, item, dx, dy, width, height):
+        if self.type(item) != "image":
+            return super()._paint_item(item, dx, dy, width, height)
+        # Tk 的位图仅用于非 Mac 回退；原生图层直接生成同样的渐变底板。
+        gradient = _objc_send(_objc().objc_getClass(b"CAGradientLayer"), "layer")
+        _objc_send(gradient, "setFrame:", _NSRect(dx, dy, width, height),
+                   restype=None, argtypes=(_NSRect,))
+        _objc_send(gradient, "setCornerRadius:", float(self.brand_radius),
+                   restype=None, argtypes=(ctypes.c_double,))
+        _objc_send(gradient, "setMasksToBounds:", True, restype=None, argtypes=(ctypes.c_bool,))
+        _objc_send(gradient, "setStartPoint:", _NSPoint(0, 1), restype=None, argtypes=(_NSPoint,))
+        _objc_send(gradient, "setEndPoint:", _NSPoint(1, 0), restype=None, argtypes=(_NSPoint,))
+        graphics = _graphics()
+        colors = []
+        try:
+            for color in self.brand_colors:
+                colors.append(graphics.CGColorCreateSRGB(*(v / 65535 for v in self.winfo_rgb(color)), 1.0))
+            values = (ctypes.c_void_p * len(colors))(*colors)
+            array = _objc_send(_objc().objc_getClass(b"NSArray"), "arrayWithObjects:count:", values,
+                               len(colors), argtypes=(ctypes.POINTER(ctypes.c_void_p), ctypes.c_ulong))
+            _objc_send(gradient, "setColors:", array, restype=None, argtypes=(ctypes.c_void_p,))
+        finally:
+            for color in colors:
+                graphics.CGColorRelease(color)
+        _objc_send(self._native_layer, "addSublayer:", gradient, restype=None, argtypes=(ctypes.c_void_p,))
+
+
 def brand_logo(parent, size, *, background, start="#887afb", end="#4943bb"):
-    """Mac 用原生图像视图保留 Retina 像素，其他环境保留现有的矢量图标。"""
-    canvas = tk.Canvas(parent, width=size, height=size, background=background,
-                       highlightthickness=0, takefocus=False)
+    """共用图形路径；Mac 原生绘制，其他平台使用 Tk 图形。"""
+    canvas = _BrandCanvas(parent, size, background, start, end)
     tile = _gradient_tile(canvas, size, round(size * 0.24), start, end, background)
     canvas.create_image(0, 0, anchor="nw", image=tile)
     canvas.image = tile
@@ -685,62 +723,6 @@ def brand_logo(parent, size, *, background, start="#887afb", end="#4943bb"):
         canvas.create_polygon(*(v * unit for v in points), fill="#ffffff", outline="")
     for points in ((13, 13, 10, 15, 13, 17), (17, 13, 20, 15, 17, 17)):
         canvas.create_line(*(v * unit for v in points), fill="#dedbff", width=1.2 * unit, capstyle="round")
-    if sys.platform == "darwin":
-        native_view = None
-
-        def release_view(event=None):
-            nonlocal native_view
-            if native_view:
-                _objc_send(native_view, "removeFromSuperview", restype=None)
-                _objc_send(native_view, "release", restype=None)
-                native_view = None
-
-        def place_view(event=None):
-            nonlocal native_view
-            window = canvas.winfo_toplevel()
-            if not canvas.winfo_ismapped():
-                return
-            try:
-                native = _window_with_title(window.title())
-                if not native:
-                    return
-                content = _objc_send(native, "contentView")
-                if native_view is None:
-                    path = str(Path(__file__).resolve().parent / "assets" / "app-icon.png")
-                    source = _objc_send(_objc().objc_getClass(b"NSString"), "stringWithUTF8String:",
-                                        path.encode("utf-8"), argtypes=(ctypes.c_char_p,))
-                    picture = _objc_send(_objc_send(_objc().objc_getClass(b"NSImage"), "alloc"),
-                                         "initWithContentsOfFile:", source, argtypes=(ctypes.c_void_p,))
-                    if not picture:
-                        return
-                    native_view = _objc_send(_objc_send(_objc().objc_getClass(b"NSImageView"), "alloc"), "init")
-                    _objc_send(native_view, "setImage:", picture, argtypes=(ctypes.c_void_p,), restype=None)
-                    _objc_send(picture, "release", restype=None)
-                    if not native_view:
-                        return
-                    _objc_send(native_view, "setImageScaling:", 3, argtypes=(ctypes.c_long,), restype=None)
-                    # Cocoa 使用左下角原点时，让下边距随窗口高度伸缩，图标保持贴近顶部。
-                    flipped = _objc_send(content, "isFlipped", restype=ctypes.c_bool)
-                    _objc_send(native_view, "setAutoresizingMask:", 32 if flipped else 8,
-                               argtypes=(ctypes.c_ulong,), restype=None)
-                    _objc_send(content, "addSubview:", native_view, argtypes=(ctypes.c_void_p,), restype=None)
-                # PNG 自带透明外缘，补回边距后，实际紫色底板仍占原来的 size 像素。
-                extent = round(size * 1.17)
-                inset = (extent - size) / 2
-                x = canvas.winfo_rootx() - window.winfo_rootx() - inset
-                y = canvas.winfo_rooty() - window.winfo_rooty() - inset
-                if not _objc_send(content, "isFlipped", restype=ctypes.c_bool):
-                    y = window.winfo_height() - y - extent
-                _objc_send(native_view, "setFrame:", _NSRect(x, y, extent, extent),
-                           argtypes=(_NSRect,), restype=None)
-                canvas.delete("all")
-            except (AttributeError, OSError, tk.TclError):
-                release_view()
-
-        canvas.bind("<Map>", place_view, add="+")
-        canvas.bind("<Configure>", place_view, add="+")
-        canvas.bind("<Unmap>", release_view, add="+")
-        canvas.bind("<Destroy>", release_view, add="+")
     return canvas
 
 
