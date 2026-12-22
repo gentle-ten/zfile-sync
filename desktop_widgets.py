@@ -190,7 +190,9 @@ class RoundedPanel(tk.Frame):
         self.surface = tk.Canvas(self, background=background, highlightthickness=0, takefocus=False)
         self.surface.place(x=0, y=0, relwidth=1, relheight=1)
         self.content = tk.Frame(self, background=fill, borderwidth=0)
-        self.content.pack(fill="both", expand=True, padx=padding, pady=padding)
+        # padding 可以是一个数或 (横向, 纵向)；pack 的二元组表示两侧不同，这里要拆成标量。
+        padx, pady = padding if isinstance(padding, (tuple, list)) else (padding, padding)
+        self.content.pack(fill="both", expand=True, padx=padx, pady=pady)
         self.bind("<Configure>", self.draw)
 
     def draw(self, event=None):
@@ -212,13 +214,16 @@ class RoundedPanel(tk.Frame):
         self.draw()
 
 
-def _rounded_image(master, fill, border, background):
-    """在小背景图上做 8×8 边缘采样，放大显示时圆角仍保持平滑。"""
-    size, radius = 26, 8
+def _rounded_image(master, fill, border, background, height=26, radius=10):
+    """在小背景图上做 8×8 边缘采样，放大显示时圆角仍保持平滑。
+
+    底图高度决定控件的最小高度（图片高度加两倍边框），紧凑按钮传入更矮的底图。
+    """
+    size = 26
     palette = [tuple(int(color[index:index + 2], 16) for index in (1, 3, 5))
                for color in (fill, border, background)]
     rows = []
-    for y in range(size):
+    for y in range(height):
         row = []
         for x in range(size):
             channels = [0, 0, 0]
@@ -226,30 +231,196 @@ def _rounded_image(master, fill, border, background):
                 for sx in range(8):
                     px, py = x + (sx + 0.5) / 8, y + (sy + 0.5) / 8
                     distance = max(radius - px, px - (size - radius), 0) ** 2
-                    distance += max(radius - py, py - (size - radius), 0) ** 2
+                    distance += max(radius - py, py - (height - radius), 0) ** 2
                     inside = distance <= radius ** 2
-                    inner = 1 <= px <= size - 1 and 1 <= py <= size - 1 and distance <= (radius - 1) ** 2
+                    inner = 1 <= px <= size - 1 and 1 <= py <= height - 1 and distance <= (radius - 1) ** 2
                     color = palette[0 if inner else 1 if inside else 2]
                     for index, value in enumerate(color):
                         channels[index] += value
             row.append("#" + "".join(f"{round(value / 64):02x}" for value in channels))
+        rows.append("{" + " ".join(row) + "}")
+    photo = tk.PhotoImage(master=master, width=size, height=height)
+    photo.put(" ".join(rows))
+    return photo
+
+
+def _gradient_image(master, width, start, end, background, height=26, radius=10):
+    """横向渐变的圆角底图：内部直接取色，只在四个圆角做 4×4 采样，宽图也不会拖慢启动。"""
+    left = [int(start[index:index + 2], 16) for index in (1, 3, 5)]
+    right = [int(end[index:index + 2], 16) for index in (1, 3, 5)]
+    back = [int(background[index:index + 2], 16) for index in (1, 3, 5)]
+    span = max(1, width - 1 - 2 * radius)
+    rows = []
+    for y in range(height):
+        row = []
+        for x in range(width):
+            ratio = min(1.0, max(0.0, (x - radius) / span))
+            color = [left[index] + (right[index] - left[index]) * ratio for index in range(3)]
+            if radius <= x <= width - 1 - radius or radius <= y <= height - 1 - radius:
+                coverage = 1.0
+            else:
+                hits = 0
+                for sy in range(4):
+                    for sx in range(4):
+                        px, py = x + (sx + 0.5) / 4, y + (sy + 0.5) / 4
+                        dx = max(radius - px, px - (width - radius), 0)
+                        dy = max(radius - py, py - (height - radius), 0)
+                        hits += dx * dx + dy * dy <= radius * radius
+                coverage = hits / 16
+            row.append("#" + "".join(
+                f"{round(color[index] * coverage + back[index] * (1 - coverage)):02x}" for index in range(3)
+            ))
+        rows.append("{" + " ".join(row) + "}")
+    photo = tk.PhotoImage(master=master, width=width, height=height)
+    photo.put(" ".join(rows))
+    return photo
+
+
+def gradient_color(x, width, start, end, radius=10):
+    """渐变底图在按钮横向 x 处的颜色；叠在渐变按钮上的图标用它取同色背景。"""
+    ratio = min(1.0, max(0.0, (x - radius) / max(1, width - 1 - 2 * radius)))
+    return "#" + "".join(
+        f"{round(int(start[index:index + 2], 16) + (int(end[index:index + 2], 16) - int(start[index:index + 2], 16)) * ratio):02x}"
+        for index in (1, 3, 5)
+    )
+
+
+def _gradient_tile(master, size, radius, start, end, background):
+    """对角渐变的圆角方块；边缘按 8×8 采样抗锯齿，用作品牌图标底板。"""
+    top = [int(start[index:index + 2], 16) for index in (1, 3, 5)]
+    bottom = [int(end[index:index + 2], 16) for index in (1, 3, 5)]
+    back = [int(background[index:index + 2], 16) for index in (1, 3, 5)]
+    rows = []
+    for y in range(size):
+        row = []
+        for x in range(size):
+            ratio = (x + y) / max(1, 2 * (size - 1))
+            color = [top[index] + (bottom[index] - top[index]) * ratio for index in range(3)]
+            hits = 0
+            for sy in range(8):
+                for sx in range(8):
+                    px, py = x + (sx + 0.5) / 8, y + (sy + 0.5) / 8
+                    dx = max(radius - px, px - (size - radius), 0)
+                    dy = max(radius - py, py - (size - radius), 0)
+                    hits += dx * dx + dy * dy <= radius * radius
+            coverage = hits / 64
+            row.append("#" + "".join(
+                f"{round(color[index] * coverage + back[index] * (1 - coverage)):02x}" for index in range(3)
+            ))
         rows.append("{" + " ".join(row) + "}")
     photo = tk.PhotoImage(master=master, width=size, height=size)
     photo.put(" ".join(rows))
     return photo
 
 
+def brand_logo(parent, size, *, background, start="#8f80f7", end="#6a5cf5"):
+    """侧栏品牌图标：紫色渐变圆角方块上叠一个白色立方体。"""
+    canvas = tk.Canvas(parent, width=size, height=size, background=background,
+                       highlightthickness=0, takefocus=False)
+    tile = _gradient_tile(canvas, size, round(size * 0.3), start, end, background)
+    canvas.create_image(0, 0, anchor="nw", image=tile)
+    canvas.image = tile
+    unit = size / 26
+    faces = (
+        ([(13, 4.2), (21.2, 8.8), (13, 13.4), (4.8, 8.8)], "#ffffff"),
+        ([(4.8, 8.8), (13, 13.4), (13, 22), (4.8, 17.4)], "#f1effd"),
+        ([(21.2, 8.8), (13, 13.4), (13, 22), (21.2, 17.4)], "#d6d0fb"),
+    )
+    for points, color in faces:
+        canvas.create_polygon(*[value * unit for point in points for value in point],
+                              fill=color, outline=color)
+    return canvas
+
+
+def draw_glow(canvas, width, height, radius, color, background, offset=3, spread=8):
+    """在按钮下方画一层向下偏移的柔光；由外向内逐层加深，模拟半透明投影。"""
+    canvas.delete("all")
+    for step in range(spread):
+        ratio = 0.92 - 0.74 * step / max(1, spread - 1)
+        fill = blend_color(color, background, ratio)
+        points = rounded_points(width, height - offset, step, radius - step)
+        points = [value + (offset if index % 2 else 0) for index, value in enumerate(points)]
+        canvas.create_polygon(points, smooth=True, splinesteps=24, fill=fill, outline=fill)
+
+
+def empty_state_icon(parent, width, height, *, background, line="#d2d4da", glyph="#9a9da5"):
+    """日志空状态插画：蛇形虚线路径两端带圆环，中间保留循环箭头，占满 90×48 画布。"""
+    canvas = tk.Canvas(parent, width=width, height=height, background=background,
+                       highlightthickness=0, takefocus=False)
+    scale_x, scale_y = width / 90, height / 48
+    stroke = 1.2
+
+    def sx(value):
+        return value * scale_x
+
+    def sy(value):
+        return value * scale_y
+
+    # 顶部与底部横线、中段横线，以及两个半圆拐弯，位置按设计稿测量。
+    top_y, mid_y, bottom_y = 3.75, 23.35, 44.1
+    right_x, left_x, radius = 59.5, 29.3, 9.8
+    line_points = [sx(11.8), sy(top_y), sx(right_x), sy(top_y)]
+    canvas.create_line(*line_points, fill=line, width=stroke, dash=(3, 3), capstyle="round")
+    mid = [sx(right_x), sy(mid_y), sx(left_x), sy(mid_y)]
+    canvas.create_line(*mid, fill=line, width=stroke, dash=(3, 3), capstyle="round")
+    bottom = [sx(left_x), sy(bottom_y), sx(79.5), sy(bottom_y)]
+    canvas.create_line(*bottom, fill=line, width=stroke, dash=(3, 3), capstyle="round")
+
+    def arc_points(cx, cy, r, start, end, steps=14):
+        return [
+            (sx(cx + r * math.cos(math.radians(start + (end - start) * index / steps))),
+             sy(cy + r * math.sin(math.radians(start + (end - start) * index / steps))))
+            for index in range(steps + 1)
+        ]
+
+    right_arc = arc_points(right_x, (top_y + mid_y) / 2, radius, -90, 90)
+    canvas.create_line(*[value for point in right_arc for value in point], fill=line, width=stroke,
+                       dash=(3, 3), capstyle="round")
+    left_arc = arc_points(left_x, (mid_y + bottom_y) / 2, radius, 270, 90, 18)
+    canvas.create_line(*[value for point in left_arc for value in point], fill=line, width=stroke,
+                       dash=(3, 3), capstyle="round")
+    for cx, cy in ((3.7, 3.7), (85.5, 44.1)):
+        canvas.create_oval(sx(cx - 3.0), sy(cy - 3.0), sx(cx + 3.0), sy(cy + 3.0),
+                           outline=line, width=1.4, fill=background)
+
+    # 中间循环箭头：上下两条圆弧带单向箭头，位置与虚线中段对齐。
+    cx, cy, r = 44.6, 23.45, 6.4
+    for start, end in ((195, 348), (15, 168)):
+        points = []
+        steps = 16
+        for index in range(steps + 1):
+            angle = math.radians(start + (end - start) * index / steps)
+            points += [sx(cx + r * math.cos(angle)), sy(cy + r * math.sin(angle))]
+        canvas.create_line(*points, fill=glyph, width=1.7, capstyle="round",
+                           arrow="last", arrowshape=(5, 6, 3))
+    return canvas
+
+
 def button_style(style, master, name, *, fill, border, foreground, hover, canvas_background, font=None,
-                 disabled=None, disabled_foreground="#9aa0b0", focus_border="#6a5cf5"):
+                 disabled=None, disabled_foreground="#9aa0b0", focus_border="#6a5cf5",
+                 gradient=None, hover_gradient=None, gradient_width=410, image_height=26, radius=10):
     """为 ttk.Button 换上可伸缩背景，保留系统按钮的焦点和键盘操作。
 
     disabled 传入 (填充, 描边) 时用于深色侧栏，避免禁用态继续使用浅灰底。
+    gradient 传入 (起色, 止色) 时改用横向渐变底图，hover_gradient 同理。
+    image_height 是底图高度，决定按钮最小高度（图片高度加两倍边框）。
     """
     colors = (
         (fill, border), disabled or ("#e6e4ef", "#dbd8e8"), (hover, border),
         (hover, border), (fill, focus_border),
     )
-    images = [_rounded_image(master, face, edge, canvas_background) for face, edge in colors]
+    if gradient is None:
+        images = [_rounded_image(master, face, edge, canvas_background, image_height, radius)
+                  for face, edge in colors]
+    else:
+        active = hover_gradient or gradient
+        images = [
+            _gradient_image(master, gradient_width, *gradient, canvas_background, image_height, radius),
+            _rounded_image(master, *colors[1], canvas_background, image_height, radius),
+            _gradient_image(master, gradient_width, *active, canvas_background, image_height, radius),
+            _gradient_image(master, gradient_width, *active, canvas_background, image_height, radius),
+            _gradient_image(master, gradient_width, *gradient, canvas_background, image_height, radius),
+        ]
     element = name.replace(".", "_") + ".surface"
     style.element_create(
         element, "image", images[0], ("disabled", images[1]), ("pressed", images[2]),
@@ -258,7 +429,8 @@ def button_style(style, master, name, *, fill, border, foreground, hover, canvas
     style.layout(name, [(element, {"sticky": "nsew", "children": [
         ("Button.padding", {"sticky": "nsew", "children": [("Button.label", {"sticky": "nsew"})]}),
     ]})])
-    options = dict(foreground=foreground, padding=(10, 2), anchor="center")
+    # width=0 让按钮按图标和文字的自然宽度排版；主题默认按「平均字符宽度」给固定宽度。
+    options = dict(foreground=foreground, padding=(10, 2), anchor="center", width=0)
     if font is not None:
         options["font"] = font
     style.configure(name, **options)
@@ -267,9 +439,11 @@ def button_style(style, master, name, *, fill, border, foreground, hover, canvas
     return images
 
 
-def entry_style(style, master, name, *, background, fill, border, foreground, focus_border="#6a5cf5"):
+def entry_style(style, master, name, *, background, fill, border, foreground, focus_border="#6a5cf5",
+                image_height=26, radius=10):
     """搜索框和配置字段共用圆角输入外观，并保留原生编辑与复制能力。"""
-    images = [_rounded_image(master, fill, color, background) for color in (border, focus_border)]
+    images = [_rounded_image(master, fill, color, background, image_height, radius)
+              for color in (border, focus_border)]
     element = name.replace(".", "_") + ".field"
     style.element_create(element, "image", images[0], ("focus", images[1]), border=8, sticky="nsew")
     style.layout(name, [(element, {"sticky": "nsew", "children": [
@@ -426,9 +600,11 @@ class ScrollThumb(tk.Canvas):
 class ProjectList(ttk.Frame):
     """使用原生按钮展示项目，统一圆角选中态、键盘操作和长名称提示。"""
 
-    def __init__(self, parent, *, background, color, typeface, on_select,
+    def __init__(self, parent, *, background, color, typeface, on_select, on_remove=None,
                  selected_color=None, selected_fill="#ffffff", hover_fill="#e9e8f6",
-                 selected_hover_fill="#fbfaff", dot_color="#1fa04c", icon_kind="folder"):
+                 selected_hover_fill="#fbfaff", dot_color="#1fa04c", icon_kind="folder",
+                 selected_icon_kind=None, halo="#ece8fb", icon_size=18, selected_icon_size=20,
+                 icon_padx=10, selected_icon_padx=10, icon_gap=16, text_reserve=64):
         super().__init__(parent, style="Side.TFrame")
         self.background = background
         self.icon_color = color
@@ -436,8 +612,18 @@ class ProjectList(ttk.Frame):
         self.row_fills = (selected_fill, hover_fill, selected_hover_fill)
         self.dot_color = dot_color
         self.icon_kind = icon_kind
+        self.selected_icon_kind = selected_icon_kind
+        self.halo = halo
+        self.icon_size = icon_size
+        self.selected_icon_size = selected_icon_size
+        self.icon_padx = icon_padx
+        self.selected_icon_padx = selected_icon_padx
+        self.icon_gap = icon_gap
+        self.text_reserve = text_reserve
         self.typeface = typeface
         self.on_select = on_select
+        # 为 None 时项目行不提供移除入口。
+        self.on_remove = on_remove
         self.rows = []
         self.buttons = []
         self.icons = []
@@ -476,12 +662,18 @@ class ProjectList(ttk.Frame):
                 style="SelectedProject.TButton" if chosen else "Project.TButton",
                 command=lambda value=path: self.on_select(value),
             )
-            button.grid(row=index, column=0, sticky="ew", pady=(0, 8))
-            # 文件夹图标改用矢量叠加，Retina 下不会因位图放大而发糊。
+            button.grid(row=index, column=0, sticky="ew", pady=(0, 9))
+            # 文件夹图标改用矢量叠加，Retina 下不会因位图放大而发糊；选中行换成带光晕的圆点。
+            if chosen and self.selected_icon_kind:
+                kind, size, padx = self.selected_icon_kind, self.selected_icon_size, self.selected_icon_padx
+            else:
+                kind, size, padx = self.icon_kind, self.icon_size, self.icon_padx
             icon = ButtonIcon(
-                button, self.icon_kind, size=18,
+                button, kind, size=size,
                 color=self.selected_icon_color if chosen else self.icon_color,
-                font=self.typeface, bg=row_fill, hover_bg=row_hover, padx=8, anchor="w",
+                font=self.typeface, bg=row_fill, hover_bg=row_hover, padx=padx,
+                gap=self.icon_gap - (size - self.icon_size), anchor="w", halo=self.halo,
+                offset_y=0 if (chosen and self.selected_icon_kind) else -1,
             )
             # 绿点只标记本次打开期间真实同步成功过的项目，不猜测历史状态。
             if statuses and statuses.get(path):
@@ -497,6 +689,10 @@ class ProjectList(ttk.Frame):
             button.bind("<MouseWheel>", self.scroll_wheel)
             for key in ("Up", "Down", "Home", "End"):
                 button.bind(f"<{key}>", lambda event, item=index: self.navigate(event, item))
+            if self.on_remove is not None:
+                # macOS 右键（含 Control＋单击）报 Button-2，Windows 为 Button-3；直接走确认框。
+                for sequence in ("<Button-2>", "<Button-3>", "<Delete>", "<BackSpace>"):
+                    button.bind(sequence, lambda event, value=path: self.request_remove(value))
             button.state(("!disabled",) if self.enabled else ("disabled",))
             self.buttons.append(button)
             self.icons.append(icon)
@@ -521,8 +717,8 @@ class ProjectList(ttk.Frame):
 
     def fit_names(self):
         for (name, _), button, icon in zip(self.rows, self.buttons, self.icons):
-            # 为文件夹图标、状态点、间距和焦点边框预留空间，不能只按文字宽度截取。
-            available = max(20, button.winfo_width() - 52)
+            # 为左侧图标、右侧状态点、间距和焦点边框预留空间，不能只按文字宽度截取。
+            available = max(20, button.winfo_width() - self.text_reserve)
             button.configure(text=ellipsize(name, self.typeface, available))
             icon.layout()
 
@@ -565,6 +761,13 @@ class ProjectList(ttk.Frame):
             elif bottom > top + height:
                 self.canvas.yview_moveto(max(0, bottom - height) / total)
             break
+
+    def request_remove(self, path):
+        """右键或删除键先确认目标仍在当前列表中再回调，由窗口弹确认框。"""
+        if self.enabled and any(row_path == path for _, row_path in self.rows):
+            self.hide_tooltip()
+            self.on_remove(path)
+        return "break"
 
     def navigate(self, event, index):
         """方向键和鼠标使用同一选择入口，继续保存上次选中的项目。"""
@@ -744,7 +947,10 @@ _STROKE = 2.0
 
 
 _ICONS = {
-    "folder": [("poly", [(3, 19), (3, 6), (9, 6), (11, 8), (21, 8), (21, 19)], True)],
+    "folder": [
+        ("poly", [(2, 21), (2, 3.5), (8.2, 3.5), (10.6, 6.8), (22, 6.8), (22, 21)], True),
+        ("line", 2, 11.2, 22, 11.2),
+    ],
     "search": [("ring", 10.5, 10.5, 6), ("line", 15, 15, 20, 20)],
     "branch": [
         ("ring", 6, 5, 2.5), ("ring", 6, 19, 2.5), ("ring", 16, 5, 2.5),
@@ -766,8 +972,9 @@ _ICONS = {
         ("dot", 11, 11, 2.4), ("line", 3, 19, 19, 3),
     ],
     "sliders": [
-        ("line", 3, 7, 5.6, 7), ("ring", 8, 7, 2.3), ("line", 10.4, 7, 21, 7),
-        ("line", 3, 17, 13.6, 17), ("ring", 16, 17, 2.3), ("line", 18.4, 17, 21, 17),
+        ("line", 3, 5.8, 13.4, 5.8), ("ring", 15.7, 5.8, 2.3), ("line", 18, 5.8, 21, 5.8),
+        ("line", 3, 12, 6.2, 12), ("ring", 8.5, 12, 2.3), ("line", 10.8, 12, 21, 12),
+        ("line", 3, 18.2, 11.7, 18.2), ("ring", 14, 18.2, 2.3), ("line", 16.3, 18.2, 21, 18.2),
     ],
     "pencil": [
         ("poly", [(4.5, 19.5), (6.2, 14.8), (16.2, 4.8), (19.2, 7.8), (9.2, 17.8), (4.5, 19.5)], True),
@@ -785,18 +992,18 @@ _ICONS = {
     ],
     "arrow-up": [("line", 12, 19, 12, 5.5), ("poly", [(6.6, 10.9), (12, 5.5), (17.4, 10.9)], False)],
     "arrow-down": [("line", 12, 5, 12, 18.5), ("poly", [(6.6, 13.1), (12, 18.5), (17.4, 13.1)], False)],
-    "chevron-down": [("poly", [(7.5, 10), (12, 14.5), (16.5, 10)], False)],
+    "chevron-down": [("poly", [(5.8, 8.2), (12, 15.8), (18.2, 8.2)], False)],
     "plus": [("line", 12, 5, 12, 19), ("line", 5, 12, 19, 12)],
     "copy": [
         ("poly", [(8.5, 8.5), (8.5, 4.5), (19.5, 4.5), (19.5, 15.5), (15.5, 15.5)], False),
         ("poly", [(4.5, 8.5), (15.5, 8.5), (15.5, 19.5), (4.5, 19.5)], True),
     ],
     "trash": [
-        ("line", 4, 6.5, 20, 6.5),
-        ("poly", [(9.2, 6.5), (9.2, 4), (14.8, 4), (14.8, 6.5)], False),
-        ("poly", [(6, 6.5), (7, 20), (17, 20), (18, 6.5)], False),
-        ("line", 10, 10, 10, 16.5),
-        ("line", 14, 10, 14, 16.5),
+        ("line", 5, 6.5, 19, 6.5),
+        ("poly", [(9.6, 6.5), (9.6, 4), (14.4, 4), (14.4, 6.5)], False),
+        ("poly", [(6.5, 6.5), (7.3, 20.2), (16.7, 20.2), (17.5, 6.5)], False),
+        ("line", 10.2, 10, 10.2, 16.5),
+        ("line", 13.8, 10, 13.8, 16.5),
     ],
     "list": [
         ("line", 9, 6, 20, 6), ("line", 9, 12, 20, 12), ("line", 9, 18, 20, 18),
@@ -809,30 +1016,75 @@ _ICONS = {
         ("line", 5.5, 5.5, 7.3, 7.3), ("line", 16.7, 16.7, 18.5, 18.5),
         ("line", 5.5, 18.5, 7.3, 16.7), ("line", 16.7, 7.3, 18.5, 5.5),
     ],
+    "refresh": [
+        ("arc", 12, 12, 9, 0, 317), ("line", 18.74, 5.74, 21, 8),
+        ("poly", [(21, 3), (21, 8), (16, 8)], False),
+    ],
+    "sync": [
+        ("arc", 12, 12, 9, 0, -137.1), ("line", 5.26, 5.74, 3, 8), ("poly", [(3, 3), (3, 8), (8, 8)], False),
+        ("arc", 12, 12, 9, 180, 42.9), ("line", 18.74, 18.26, 21, 16), ("poly", [(16, 16), (21, 16), (21, 21)], False),
+    ],
+    "swap": [
+        ("line", 4, 8, 20, 8), ("poly", [(16, 4), (20, 8), (16, 12)], False),
+        ("line", 20, 16, 4, 16), ("poly", [(8, 12), (4, 16), (8, 20)], False),
+    ],
+    "cloud-up": [
+        ("arc", 15, 12, 5, 42.5, -59), ("line", 18, 7, 16.74, 7), ("arc", 9, 9, 8, -14.5, -231.3),
+        ("line", 12, 13, 12, 21), ("poly", [(8, 17), (12, 13), (16, 17)], False),
+    ],
+    "cloud-down": [
+        ("arc", 15, 12, 5, 42.5, -59), ("line", 18, 7, 16.74, 7), ("arc", 9, 9, 8, -14.5, -231.3),
+        ("line", 12, 13, 12, 21), ("poly", [(8, 17), (12, 21), (16, 17)], False),
+    ],
+    "chevron-right": [("poly", [(9, 6), (15, 12), (9, 18)], False)],
+    "arrow-right": [("line", 5, 12, 19, 12), ("poly", [(13, 6), (19, 12), (13, 18)], False)],
+    "arrow-up-right": [("line", 7, 17, 17, 7), ("poly", [(9, 7), (17, 7), (17, 15)], False)],
+    "user-cog": [
+        ("ring", 9, 7, 4),
+        ("poly", [(2, 21), (2, 19), (3.2, 16.8), (5, 15.3), (7, 15), (10, 15), (11.8, 15.6), (13, 17)], False),
+        ("ring", 18, 18, 2),
+        ("line", 20.9, 18, 22.2, 18), ("line", 19.45, 20.5, 20.1, 21.6), ("line", 16.55, 20.5, 15.9, 21.6),
+        ("line", 15.1, 18, 13.8, 18), ("line", 16.55, 15.5, 15.9, 14.4), ("line", 19.45, 15.5, 20.1, 14.4),
+    ],
+    "folder-filled": [
+        ("fill", [(1.8, 9.7), (1.8, 5.5), (2.8, 3.7), (4.2, 2.9), (8.2, 2.9), (10.4, 5.5),
+                  (21.4, 5.5), (22.2, 6.5), (22.2, 9.7)], 0.18),
+        ("fill", [(1.8, 11.1), (22.2, 11.1), (22.2, 18.5), (21.4, 19.5), (20.4, 20.3),
+                  (3.6, 20.3), (2.6, 19.5), (1.8, 18.5)], 0),
+    ],
 }
 
 
-def _draw_path(canvas, ops, s, color):
+def _draw_path(canvas, ops, s, color, offset=(0, 0)):
     """把描边路径画到 Canvas：圆头圆角、像素宽度随尺寸缩放，Retina 下按物理像素抗锯齿。"""
     width = max(1.0, _STROKE * s)
+    ox, oy = offset
     for op in ops:
         kind = op[0]
         if kind == "line":
-            canvas.create_line(*[c * s for c in op[1:]], fill=color, width=width,
+            _, x0, y0, x1, y1 = op
+            canvas.create_line(x0 * s + ox, y0 * s + oy, x1 * s + ox, y1 * s + oy, fill=color, width=width,
                                capstyle="round", joinstyle="round")
         elif kind == "poly":
             _, points, closed = op
-            flat = [c * s for point in points for c in point]
+            flat = [value * s + (ox if index % 2 == 0 else oy)
+                    for index, value in enumerate(value for point in points for value in point)]
             if closed:
-                flat += [points[0][0] * s, points[0][1] * s]
+                flat += [points[0][0] * s + ox, points[0][1] * s + oy]
             canvas.create_line(*flat, fill=color, width=width, capstyle="round", joinstyle="round")
+        elif kind == "fill":
+            _, points, tint = op
+            flat = [value * s + (ox if index % 2 == 0 else oy)
+                    for index, value in enumerate(value for point in points for value in point)]
+            fill = blend_color(color, "#ffffff", tint) if tint else color
+            canvas.create_polygon(*flat, fill=fill, outline=fill)
         elif kind == "ring":
             _, cx, cy, r = op
-            canvas.create_oval((cx - r) * s, (cy - r) * s, (cx + r) * s, (cy + r) * s,
+            canvas.create_oval((cx - r) * s + ox, (cy - r) * s + oy, (cx + r) * s + ox, (cy + r) * s + oy,
                                outline=color, width=width)
         elif kind == "dot":
             _, cx, cy, r = op
-            canvas.create_oval((cx - r) * s, (cy - r) * s, (cx + r) * s, (cy + r) * s,
+            canvas.create_oval((cx - r) * s + ox, (cy - r) * s + oy, (cx + r) * s + ox, (cy + r) * s + oy,
                                fill=color, outline="")
         else:
             _, cx, cy, r, a0, a1 = op
@@ -840,16 +1092,16 @@ def _draw_path(canvas, ops, s, color):
             flat = []
             for index in range(steps + 1):
                 angle = math.radians(a0 + (a1 - a0) * index / steps)
-                flat += [(cx + r * math.cos(angle)) * s, (cy + r * math.sin(angle)) * s]
+                flat += [ox + (cx + r * math.cos(angle)) * s, oy + (cy + r * math.sin(angle)) * s]
             canvas.create_line(*flat, fill=color, width=width, capstyle="round", joinstyle="round")
 
 
 def _draw_cloud(canvas, s, color, direction):
     dy = -3 if direction else 0
-    for cx, cy, r in ((7, 12.5 + dy, 3.6), (12, 9.5 + dy, 5), (17, 12.5 + dy, 3.6)):
+    for cx, cy, r in ((6.3, 14.4 + dy, 4.8), (12, 9.3 + dy, 6.4), (17.7, 14.4 + dy, 4.8)):
         canvas.create_oval((cx - r) * s, (cy - r) * s, (cx + r) * s, (cy + r) * s,
                            fill=color, outline="")
-    canvas.create_rectangle(7 * s, (12.5 + dy) * s, 17 * s, (16.1 + dy) * s, fill=color, outline="")
+    canvas.create_rectangle(6.3 * s, (14.4 + dy) * s, 17.7 * s, (19.0 + dy) * s, fill=color, outline="")
     if direction == "up":
         canvas.create_rectangle(10.8 * s, 18 * s, 13.2 * s, 21.5 * s, fill=color, outline="")
         canvas.create_polygon(12 * s, 15.5 * s, 9.3 * s, 18.5 * s, 14.7 * s, 18.5 * s, fill=color, outline="")
@@ -858,19 +1110,46 @@ def _draw_cloud(canvas, s, color, direction):
         canvas.create_polygon(12 * s, 21.5 * s, 9.3 * s, 18.5 * s, 14.7 * s, 18.5 * s, fill=color, outline="")
 
 
-def _paint_icon(canvas, size, kind, color, direction=None):
+def _gear_outline(teeth=8, outer=10.7, root=8.0):
+    """生成齿轮外轮廓多边形：8 个圆角齿，中心留出内环，24×24 坐标系。"""
+    points = []
+    step = 360 / teeth
+    for index in range(teeth):
+        center = index * step
+        for angle, radius in ((center - 16, root), (center - 10, outer), (center + 10, outer), (center + 16, root)):
+            rad = math.radians(angle - 90)
+            points.append((12 + radius * math.cos(rad), 12 + radius * math.sin(rad)))
+    return points
+
+
+def _paint_icon(canvas, size, kind, color, direction=None, halo=None):
     canvas.delete("all")
     if kind == "cloud":
         _draw_cloud(canvas, size / 24, color, direction)
+    elif kind == "gear":
+        scale = size / 24
+        outline = _gear_outline()
+        flat = [value * scale for point in outline for value in point]
+        flat += [outline[0][0] * scale, outline[0][1] * scale]
+        width = max(1.0, _STROKE * 0.95 * scale)
+        canvas.create_line(*flat, fill=color, width=width, capstyle="round", joinstyle="round")
+        canvas.create_oval(8.2 * scale, 8.2 * scale, 15.8 * scale, 15.8 * scale,
+                           outline=color, width=width)
+    elif kind == "dot":
+        # 选中项目的圆点外圈带一层浅色光晕。
+        scale = size / 24
+        canvas.create_oval(1.5 * scale, 1.5 * scale, 22.5 * scale, 22.5 * scale,
+                           fill=halo or "#ece8fb", outline="")
+        canvas.create_oval(6 * scale, 6 * scale, 18 * scale, 18 * scale, fill=color, outline="")
     else:
         _draw_path(canvas, _ICONS[kind], size / 24, color)
 
 
-def vector_icon(parent, size, *, background, kind, color, edge=None, direction=None):
+def vector_icon(parent, size, *, background, kind, color, edge=None, direction=None, halo=None):
     """Canvas 矢量图标：Core Graphics 按物理分辨率抗锯齿，Retina 下不经过位图放大。"""
     canvas = tk.Canvas(parent, width=size, height=size, background=background,
                        highlightthickness=0, takefocus=False)
-    _paint_icon(canvas, size, kind, color, direction)
+    _paint_icon(canvas, size, kind, color, direction, halo)
     return canvas
 
 
@@ -878,21 +1157,34 @@ class ButtonIcon:
     """透明占位图让 ttk 正常排版「图标+文字」，再在占位处叠矢量图标，左对齐和居中都准确。"""
 
     def __init__(self, button, kind, *, size, color, font, bg, hover_bg,
-                 gap=7, direction=None, padx=10, anchor="center"):
+                 gap=7, direction=None, padx=10, anchor="center", halo=None, offset_y=0):
         self.button, self.kind, self.size = button, kind, size
+        self.offset_y = offset_y
         self.color, self.font, self.gap, self.direction = color, font, gap, direction
         self.bg, self.hover_bg, self.padx, self.anchor = bg, hover_bg, padx, anchor
-        # 全透明占位图只占宽度参与布局，真正显示的是上面的矢量 Canvas。
-        self.spacer = tk.PhotoImage(master=button, width=size + gap, height=size)
+        self.halo = halo
+        self.background_at = None
+        self.left = padx
+        # 全透明占位图只占宽度参与布局，高度不超过文字行高，避免放大图标撑高按钮。
+        spacer_height = max(1, min(size, font.metrics("linespace")))
+        self.spacer = tk.PhotoImage(master=button, width=size + gap, height=spacer_height)
         button.configure(image=self.spacer, compound="left")
         self.canvas = tk.Canvas(button, width=size, height=size, background=bg,
                                 highlightthickness=0, takefocus=False)
         self.canvas.bind("<Button-1>", lambda event: button.invoke())
         button.bind("<Configure>", lambda event: self.layout(), add="+")
-        button.bind("<Enter>", lambda event: self.canvas.configure(background=self.hover_bg), add="+")
-        button.bind("<Leave>", lambda event: self.canvas.configure(background=self.bg), add="+")
-        _paint_icon(self.canvas, size, kind, color, direction)
+        button.bind("<Enter>", lambda event: self.paint_background(True), add="+")
+        button.bind("<Leave>", lambda event: self.paint_background(False), add="+")
+        _paint_icon(self.canvas, size, kind, color, direction, halo)
         self.layout()
+
+    def paint_background(self, hover):
+        """图标底色跟随按钮当前状态；渐变按钮按图标所在位置取色，不留色块。"""
+        if self.background_at is not None and self.button.winfo_width() > 1:
+            color = self.background_at(self.left + self.size / 2, self.button.winfo_width(), hover)
+        else:
+            color = self.hover_bg if hover else self.bg
+        self.canvas.configure(background=color)
 
     def layout(self):
         width, height = self.button.winfo_width(), self.button.winfo_height()
@@ -902,22 +1194,25 @@ class ButtonIcon:
             # 左对齐按钮：占位图紧贴左内边距。
             left = self.padx
         else:
-            # 居中按钮：占位图和文字作为一组一起居中。
+            # 居中按钮：占位图和文字作为一组一起居中；ttk 在图标与文字之间固定留 4 像素。
             text_width = self.font.measure(self.button.cget("text"))
             content = width - 2 * self.padx
-            left = self.padx + max(0, (content - (self.size + self.gap) - text_width) // 2)
-        self.canvas.place(x=left, y=max(0, (height - self.size) // 2))
+            left = self.padx + max(0, (content - (self.size + self.gap + text_width + 4)) // 2)
+        self.left = left
+        self.canvas.place(x=left, y=max(0, (height - self.size) // 2 + self.offset_y))
+        self.paint_background(False)
 
     def set_color(self, color):
         self.color = color
-        _paint_icon(self.canvas, self.size, self.kind, color, self.direction)
+        _paint_icon(self.canvas, self.size, self.kind, color, self.direction, self.halo)
 
-    def set_background(self, bg, hover_bg=None):
+    def set_background(self, bg, hover_bg=None, background_at=None):
         """禁用或恢复按钮时同步图标底色，避免灰底上残留彩色方块。"""
         self.bg = bg
         self.hover_bg = hover_bg or bg
-        self.canvas.configure(background=bg)
+        self.background_at = background_at
+        self.paint_background(False)
 
     def set_icon(self, kind):
         self.kind = kind
-        _paint_icon(self.canvas, self.size, kind, self.color, self.direction)
+        _paint_icon(self.canvas, self.size, kind, self.color, self.direction, self.halo)

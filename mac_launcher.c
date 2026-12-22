@@ -152,6 +152,11 @@ static const char *BOOTSTRAP =
     "sys.dont_write_bytecode = True\n"
     "entry = os.environ.pop('ZF_ENTRY')\n"
     "tool = os.environ.pop('ZF_TOOL_DIR')\n"
+    "python = os.environ.pop('ZF_PYTHON', '')\n"
+    "if python and os.path.exists(python):\n"
+    "    sys.executable = python\n"
+    "    if hasattr(sys, '_base_executable'):\n"
+    "        sys._base_executable = python\n"
     "sys.path.insert(0, tool)\n"
     "sys.path.insert(0, os.path.dirname(entry))\n"
     "sys.argv = [entry]\n"
@@ -190,8 +195,10 @@ static int run_embedded(const Interpreter *item, const char *entry, const char *
         return 0;
     }
     // os.environ 在 Py_Initialize 时从进程环境生成快照，必须先写入再初始化。
+    // 嵌入后 sys.executable 默认指向启动器本身，后台同步子进程会启动错程序。
     setenv("ZF_ENTRY", entry, 1);
     setenv("ZF_TOOL_DIR", tool_dir, 1);
+    setenv("ZF_PYTHON", item->bin, 1);
     initialize();
     if (run("import sys, tkinter\n"
             "assert sys.version_info >= (3, 9) and tkinter.TkVersion >= 8.6\n") != 0) {
