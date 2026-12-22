@@ -6,6 +6,8 @@ import math
 import platform
 import sys
 import tkinter as tk
+from functools import lru_cache
+from pathlib import Path
 from tkinter import font as tkfont, ttk
 
 
@@ -111,45 +113,143 @@ def adopt_macos_window_chrome(window, hide_title=False):
         return 0
 
 
-class PasswordEntry(ttk.Frame):
-    """密码值仍由原变量保存；小眼睛只切换显示，不改动凭据内容。"""
+class PasswordEntry(tk.Frame):
+    """一体化密码输入框：小眼睛切换按钮内嵌于边框容器右侧，避免独立按钮产生的接缝。"""
 
-    def __init__(self, parent, *, textvariable, width=1, entry_style="Field.TEntry",
-                 button_style="Field.TButton", icon_color="#6d5fe0",
-                 icon_bg="#f3f1fb", icon_hover_bg="#ece9fa"):
-        super().__init__(parent)
+    def __init__(self, parent, *, textvariable, width=1, background="#ffffff",
+                 fill="#ffffff", border="#d9dae3", focus_border="#6556ee",
+                 foreground="#201e2e", disabled_fill="#f4f3f8", disabled_border="#e3e0ed",
+                 disabled_fg="#9a95ab", pill_fill="#f4f2fa", pill_border="#eae6f4",
+                 pill_hover="#ebe7f6", icon_color="#5a517e", typeface=None, height=38):
+        super().__init__(parent, background=background)
         self.columnconfigure(0, weight=1)
         self.visible = False
-        self.entry = ttk.Entry(self, textvariable=textvariable, width=width, show="•", style=entry_style)
-        self.entry.grid(row=0, column=0, sticky="ew")
-        # 保留文字和原生按钮键盘语义，既能看图标，也能用 Tab／空格切换。
-        self.toggle_button = ttk.Button(
-            self, text="显示", width=4, command=self.toggle_password, takefocus=True, style=button_style,
+        self.enabled = True
+        self.focused = False
+        self.hover = False
+        self.palette = {
+            "fill": fill, "border": border, "focus_border": focus_border,
+            "foreground": foreground, "disabled_fill": disabled_fill,
+            "disabled_border": disabled_border, "disabled_fg": disabled_fg,
+            "pill_fill": pill_fill, "pill_border": pill_border,
+            "pill_hover": pill_hover, "icon_color": icon_color,
+        }
+        text_font = typeface or tkfont.nametofont("TkDefaultFont")
+        pill_font = text_font.copy()
+        pill_font.configure(size=-12)
+        self.frame = RoundedPanel(
+            self, background=background, fill=fill, border=border, padding=(6, 4), radius=9,
         )
-        self.toggle_button.grid(row=0, column=1, padx=(8, 0))
-        self.eye_icon = ButtonIcon(
-            self.toggle_button, "eye", size=16, color=icon_color, gap=5,
-            font=tkfont.nametofont("TkDefaultFont"), bg=icon_bg, hover_bg=icon_hover_bg,
+        self.frame.configure(height=height)
+        self.frame.pack_propagate(False)
+        self.frame.grid(row=0, column=0, sticky="ew")
+        inner = self.frame.content
+        inner.columnconfigure(0, weight=1)
+        inner.rowconfigure(0, weight=1)
+
+        self.entry = tk.Entry(
+            inner, textvariable=textvariable, width=width, show="•",
+            bd=0, highlightthickness=0, relief="flat",
+            background=fill, foreground=foreground,
+            disabledbackground=disabled_fill, disabledforeground=disabled_fg,
+            insertbackground=focus_border, font=text_font,
         )
+        self.entry.grid(row=0, column=0, sticky="ew", padx=6)
+        self.entry.bind("<FocusIn>", lambda event: self._set_focus(True))
+        self.entry.bind("<FocusOut>", lambda event: self._set_focus(False))
+        for widget in (inner, self.frame.surface):
+            widget.bind("<Button-1>", lambda event: self.entry.focus_set() if self.enabled else None)
+
+        # 使用内嵌圆角胶囊承接眼睛图标与文字，保留 Tab/空格/回车切换语义。
+        self.toggle_panel = RoundedPanel(
+            inner, background=fill, fill=pill_fill, border=pill_border,
+            padding=(8, 3), radius=6,
+        )
+        self.toggle_panel.grid(row=0, column=1, sticky="e")
+        self.toggle_panel.configure(cursor="hand2", takefocus=True)
+        pill_body = self.toggle_panel.content
+        self.eye_canvas = vector_icon(pill_body, 14, background=pill_fill, kind="eye", color=icon_color)
+        self.eye_canvas.pack(side="left")
+        self.toggle_label = tk.Label(
+            pill_body, text="显示", background=pill_fill, foreground=icon_color,
+            font=pill_font, cursor="hand2",
+        )
+        self.toggle_label.pack(side="left", padx=(4, 0))
+        self.toggle_button = self.toggle_panel
+
+        for widget in (self.toggle_panel, self.toggle_panel.surface, pill_body, self.eye_canvas, self.toggle_label):
+            widget.bind("<Button-1>", self._on_toggle_click)
+            widget.bind("<Enter>", lambda event: self._set_hover(True))
+            widget.bind("<Leave>", lambda event: self._set_hover(False))
+        self.toggle_panel.bind("<space>", self._on_toggle_click)
+        self.toggle_panel.bind("<Return>", self._on_toggle_click)
+        self.toggle_panel.bind("<FocusIn>", lambda event: self._paint_pill())
+        self.toggle_panel.bind("<FocusOut>", lambda event: self._paint_pill())
+
+    def _on_toggle_click(self, event=None):
+        if self.enabled:
+            self.toggle_password()
+        return "break"
+
+    def _set_focus(self, focused):
+        self.focused = focused
+        self._paint_shell()
+
+    def _set_hover(self, hover):
+        self.hover = hover
+        self._paint_pill()
+
+    def _paint_shell(self):
+        p = self.palette
+        if not self.enabled:
+            fill, border = p["disabled_fill"], p["disabled_border"]
+        else:
+            fill = p["fill"]
+            border = p["focus_border"] if self.focused else p["border"]
+        self.frame.set_colors(fill, border)
+        self.entry.configure(background=fill, disabledbackground=p["disabled_fill"])
+        self.toggle_panel.surface.configure(background=fill)
+        self.toggle_panel.configure(background=fill)
+        self.toggle_panel.draw()
+        self._paint_pill()
+
+    def _paint_pill(self):
+        p = self.palette
+        if not self.enabled:
+            fill, border, fg = "#eeecf5", "#e2deee", p["disabled_fg"]
+        else:
+            fill = p["pill_hover"] if self.hover else p["pill_fill"]
+            border = p["focus_border"] if self.focus_get() is self.toggle_panel else p["pill_border"]
+            fg = p["icon_color"]
+        self.toggle_panel.set_colors(fill, border)
+        self.eye_canvas.configure(background=fill)
+        _paint_icon(self.eye_canvas, 14, "eye-off" if self.visible else "eye", fg)
+        self.toggle_label.configure(background=fill, foreground=fg)
 
     def toggle_password(self):
         """每个密码框独立切换，重新打开设置时默认恢复遮挡。"""
         self.visible = not self.visible
         self.entry.configure(show="" if self.visible else "•")
-        self.toggle_button.configure(text="隐藏" if self.visible else "显示")
-        self.eye_icon.set_icon("eye-off" if self.visible else "eye")
-        self.eye_icon.layout()
+        self.toggle_label.configure(text="隐藏" if self.visible else "显示")
+        self._paint_pill()
 
     def state(self, statespec=None):
-        """继承默认连接或清除密码时，同时禁用输入和小眼睛并恢复遮挡。"""
+        """模拟 ttk state 协议；禁用时同步禁用小眼睛并恢复遮挡。"""
         if statespec is None:
-            return self.entry.state()
-        changed = self.entry.state(statespec)
-        disabled = self.entry.instate(("disabled",))
-        if disabled and self.visible:
+            return ("disabled",) if not self.enabled else ()
+        if "disabled" in statespec:
+            self.enabled = False
+        elif "!disabled" in statespec:
+            self.enabled = True
+        if not self.enabled and self.visible:
             self.toggle_password()
-        self.toggle_button.state(("disabled",) if disabled else ("!disabled",))
-        return changed
+        self.entry.configure(state="normal" if self.enabled else "disabled")
+        cursor = "hand2" if self.enabled else "arrow"
+        for widget in (self.toggle_panel, self.toggle_label, self.eye_canvas):
+            widget.configure(cursor=cursor)
+        self.toggle_panel.configure(takefocus=self.enabled)
+        self._paint_shell()
+        return ()
 
     def focus_set(self):
         self.entry.focus_set()
@@ -165,28 +265,31 @@ def blend_color(color, target, ratio):
     return "#" + "".join(f"{round(value):02x}" for value in values)
 
 
-def rounded_points(width, height, margin, radius):
-    """生成圆角矩形轮廓的控制点；margin 是到外框的像素内缩量。"""
-    radius = max(1.0, min(radius, (width - 2 * margin) / 2, (height - 2 * margin) / 2))
-    left, top, right, bottom = margin, margin, width - margin, height - margin
-    return (
-        left + radius, top, right - radius, top, right, top, right, top + radius,
-        right, bottom - radius, right, bottom, right - radius, bottom,
-        left + radius, bottom, left, bottom, left, bottom - radius, left, top + radius, left, top,
-    )
+def rounded_points(width, height, margin, radius, top=0):
+    """按圆弧生成四角，避免不同 Tk 版本的平滑插值改变实际半径。"""
+    radius = max(1.0, min(radius, (width - 2 * margin) / 2, (height - top - 2 * margin) / 2))
+    left, right = margin + radius, width - margin - radius
+    upper, lower = top + margin + radius, height - margin - radius
+    points = []
+    for cx, cy, start in ((right, upper, -90), (right, lower, 0), (left, lower, 90), (left, upper, 180)):
+        for angle in range(start, start + 91, 10):
+            rad = math.radians(angle)
+            points.extend((cx + radius * math.cos(rad), cy + radius * math.sin(rad)))
+    return points
 
 
 class RoundedPanel(tk.Frame):
     """保留正常的 Tk 布局与键盘语义，仅在内容后方绘制圆角背景。"""
 
     def __init__(self, parent, *, background, fill, border, padding=16, radius=12,
-                 shadow=0, shadow_color="#ded8f0"):
+                 shadow=0, shadow_color="#ded8f0", footer_fill=None):
         super().__init__(parent, background=background, borderwidth=0)
         self.fill = fill
         self.border = border
         self.radius = radius
         self.shadow = shadow
         self.shadow_color = shadow_color
+        self.footer_fill = footer_fill
         self.surface = tk.Canvas(self, background=background, highlightthickness=0, takefocus=False)
         self.surface.place(x=0, y=0, relwidth=1, relheight=1)
         self.content = tk.Frame(self, background=fill, borderwidth=0)
@@ -204,9 +307,13 @@ class RoundedPanel(tk.Frame):
             ratio = 0.06 + 0.24 * step / max(1, spread - 1)
             color = blend_color(self.fill, self.shadow_color, ratio)
             points = rounded_points(width, height, step + 1, self.radius - step)
-            self.surface.create_polygon(points, smooth=True, splinesteps=24, fill=color, outline=color)
+            self.surface.create_polygon(points, fill=color, outline=color)
         points = rounded_points(width, height, spread + 1, self.radius - spread)
-        self.surface.create_polygon(points, smooth=True, splinesteps=24, fill=self.fill, outline=self.border)
+        self.surface.create_polygon(points, fill=self.fill, outline=self.border)
+        if self.footer_fill:
+            # 内容区留出上下圆角，底部露出的背景与实际底栏同色。
+            points = rounded_points(width, height, 1, self.radius, top=height - 2 * self.radius - 2)
+            self.surface.create_polygon(points, fill=self.footer_fill, outline=self.border)
 
     def set_colors(self, fill, border):
         self.fill, self.border = fill, border
@@ -214,75 +321,91 @@ class RoundedPanel(tk.Frame):
         self.draw()
 
 
-def _rounded_image(master, fill, border, background, height=26, radius=10):
-    """在小背景图上做 8×8 边缘采样，放大显示时圆角仍保持平滑。
+class PopupPanel(tk.Toplevel):
+    """透明圆角浮层，避免在不同颜色的卡片上露出矩形背景和模拟投影色带。"""
 
-    底图高度决定控件的最小高度（图片高度加两倍边框），紧凑按钮传入更矮的底图。
-    """
+    def __init__(self, parent, *, fill, border, padding=12, radius=12):
+        super().__init__(parent)
+        self.withdraw()
+        self.overrideredirect(True)
+        self.transient(parent)
+        self.title(f"ZFilePopup-{id(self)}")
+        self.attributes("-topmost", parent.attributes("-topmost"))
+        backdrop = fill
+        if sys.platform == "darwin":
+            self.attributes("-transparent", True)
+        elif sys.platform == "win32":
+            backdrop = "#010203"
+            self.attributes("-transparentcolor", backdrop)
+        self.configure(background=backdrop)
+        self.panel = RoundedPanel(self, background=backdrop, fill=fill, border=border,
+                                  padding=padding, radius=radius)
+        self.panel.pack(fill="both", expand=True)
+        self.content = self.panel.content
+
+    def show(self, x, y, width, height):
+        """尺寸与屏幕坐标确定后再显示，避免浮层在默认位置短暂闪现。"""
+        self.geometry(f"{width}x{height}+{x}+{y}")
+        self.deiconify()
+        self.wait_visibility()
+        if sys.platform == "darwin":
+            try:
+                self.update_idletasks()
+                native = _window_with_title(self.title())
+                if native:
+                    # Tk 的离屏 Canvas 会丢失透明色，交给原生图层裁切整个白色面板。
+                    _objc_send(native, "setOpaque:", False, restype=None, argtypes=(ctypes.c_bool,))
+                    clear = _objc_send(_objc().objc_getClass(b"NSColor"), "clearColor")
+                    _objc_send(native, "setBackgroundColor:", clear, restype=None, argtypes=(ctypes.c_void_p,))
+                    content = _objc_send(native, "contentView")
+                    _objc_send(content, "setWantsLayer:", True, restype=None, argtypes=(ctypes.c_bool,))
+                    layer = _objc_send(content, "layer")
+                    _objc_send(layer, "setCornerRadius:", float(self.panel.radius),
+                               restype=None, argtypes=(ctypes.c_double,))
+                    _objc_send(layer, "setMasksToBounds:", True, restype=None, argtypes=(ctypes.c_bool,))
+            except (AttributeError, OSError, tk.TclError):
+                # 外观增强不可用时保留白色面板，搜索和分支切换仍可使用。
+                pass
+        self.lift()
+
+
+@lru_cache(maxsize=1024)
+def _corner_coverage(x, y, radius):
+    """同半径的四个角和各个按钮状态共用采样结果，避免启动时逐张重复计算。"""
+    inner = outer = 0
+    for sy in range(8):
+        for sx in range(8):
+            distance = (radius - x - (sx + 0.5) / 8) ** 2 + (radius - y - (sy + 0.5) / 8) ** 2
+            outer += distance <= radius ** 2
+            inner += distance <= (radius - 1) ** 2
+    return inner, outer - inner, 64 - outer
+
+
+def _rounded_image(master, fill, border, background, height=26, radius=10, gradient=None):
+    """只对圆角做 8×8 边缘采样，直边与内部直接填色。"""
     size = 26
+    # 九宫格中间至少保留一个像素供主题平铺，否则输入框中间会透出系统灰底。
+    height = max(height, radius * 2 + 1)
     palette = [tuple(int(color[index:index + 2], 16) for index in (1, 3, 5))
                for color in (fill, border, background)]
     rows = []
     for y in range(height):
+        if gradient:
+            fill = blend_color(*gradient, y / (height - 1))
+            palette[0] = tuple(int(fill[index:index + 2], 16) for index in (1, 3, 5))
         row = []
         for x in range(size):
-            channels = [0, 0, 0]
-            for sy in range(8):
-                for sx in range(8):
-                    px, py = x + (sx + 0.5) / 8, y + (sy + 0.5) / 8
-                    distance = max(radius - px, px - (size - radius), 0) ** 2
-                    distance += max(radius - py, py - (height - radius), 0) ** 2
-                    inside = distance <= radius ** 2
-                    inner = 1 <= px <= size - 1 and 1 <= py <= height - 1 and distance <= (radius - 1) ** 2
-                    color = palette[0 if inner else 1 if inside else 2]
-                    for index, value in enumerate(color):
-                        channels[index] += value
+            dx, dy = min(x, size - 1 - x), min(y, height - 1 - y)
+            if dx >= radius or dy >= radius:
+                row.append(border if dx == 0 or dy == 0 else fill)
+                continue
+            weights = _corner_coverage(dx, dy, radius)
+            channels = [sum(value * weight for value, weight in zip(channel, weights)) for channel in zip(*palette)]
             row.append("#" + "".join(f"{round(value / 64):02x}" for value in channels))
         rows.append("{" + " ".join(row) + "}")
     photo = tk.PhotoImage(master=master, width=size, height=height)
     photo.put(" ".join(rows))
     return photo
-
-
-def _gradient_image(master, width, start, end, background, height=26, radius=10):
-    """横向渐变的圆角底图：内部直接取色，只在四个圆角做 4×4 采样，宽图也不会拖慢启动。"""
-    left = [int(start[index:index + 2], 16) for index in (1, 3, 5)]
-    right = [int(end[index:index + 2], 16) for index in (1, 3, 5)]
-    back = [int(background[index:index + 2], 16) for index in (1, 3, 5)]
-    span = max(1, width - 1 - 2 * radius)
-    rows = []
-    for y in range(height):
-        row = []
-        for x in range(width):
-            ratio = min(1.0, max(0.0, (x - radius) / span))
-            color = [left[index] + (right[index] - left[index]) * ratio for index in range(3)]
-            if radius <= x <= width - 1 - radius or radius <= y <= height - 1 - radius:
-                coverage = 1.0
-            else:
-                hits = 0
-                for sy in range(4):
-                    for sx in range(4):
-                        px, py = x + (sx + 0.5) / 4, y + (sy + 0.5) / 4
-                        dx = max(radius - px, px - (width - radius), 0)
-                        dy = max(radius - py, py - (height - radius), 0)
-                        hits += dx * dx + dy * dy <= radius * radius
-                coverage = hits / 16
-            row.append("#" + "".join(
-                f"{round(color[index] * coverage + back[index] * (1 - coverage)):02x}" for index in range(3)
-            ))
-        rows.append("{" + " ".join(row) + "}")
-    photo = tk.PhotoImage(master=master, width=width, height=height)
-    photo.put(" ".join(rows))
-    return photo
-
-
-def gradient_color(x, width, start, end, radius=10):
-    """渐变底图在按钮横向 x 处的颜色；叠在渐变按钮上的图标用它取同色背景。"""
-    ratio = min(1.0, max(0.0, (x - radius) / max(1, width - 1 - 2 * radius)))
-    return "#" + "".join(
-        f"{round(int(start[index:index + 2], 16) + (int(end[index:index + 2], 16) - int(start[index:index + 2], 16)) * ratio):02x}"
-        for index in (1, 3, 5)
-    )
 
 
 def _gradient_tile(master, size, radius, start, end, background):
@@ -296,14 +419,8 @@ def _gradient_tile(master, size, radius, start, end, background):
         for x in range(size):
             ratio = (x + y) / max(1, 2 * (size - 1))
             color = [top[index] + (bottom[index] - top[index]) * ratio for index in range(3)]
-            hits = 0
-            for sy in range(8):
-                for sx in range(8):
-                    px, py = x + (sx + 0.5) / 8, y + (sy + 0.5) / 8
-                    dx = max(radius - px, px - (size - radius), 0)
-                    dy = max(radius - py, py - (size - radius), 0)
-                    hits += dx * dx + dy * dy <= radius * radius
-            coverage = hits / 64
+            dx, dy = min(x, size - 1 - x), min(y, size - 1 - y)
+            coverage = 1 if dx >= radius or dy >= radius else 1 - _corner_coverage(dx, dy, radius)[2] / 64
             row.append("#" + "".join(
                 f"{round(color[index] * coverage + back[index] * (1 - coverage)):02x}" for index in range(3)
             ))
@@ -313,118 +430,109 @@ def _gradient_tile(master, size, radius, start, end, background):
     return photo
 
 
-def brand_logo(parent, size, *, background, start="#8f80f7", end="#6a5cf5"):
-    """侧栏品牌图标：紫色渐变圆角方块上叠一个白色立方体。"""
+def brand_logo(parent, size, *, background, start="#887afb", end="#4943bb"):
+    """Mac 用原生图像视图保留 Retina 像素，其他环境保留现有的矢量图标。"""
     canvas = tk.Canvas(parent, width=size, height=size, background=background,
                        highlightthickness=0, takefocus=False)
-    tile = _gradient_tile(canvas, size, round(size * 0.3), start, end, background)
+    tile = _gradient_tile(canvas, size, round(size * 0.24), start, end, background)
     canvas.create_image(0, 0, anchor="nw", image=tile)
     canvas.image = tile
-    unit = size / 26
-    faces = (
-        ([(13, 4.2), (21.2, 8.8), (13, 13.4), (4.8, 8.8)], "#ffffff"),
-        ([(4.8, 8.8), (13, 13.4), (13, 22), (4.8, 17.4)], "#f1effd"),
-        ([(21.2, 8.8), (13, 13.4), (13, 22), (21.2, 17.4)], "#d6d0fb"),
-    )
-    for points, color in faces:
-        canvas.create_polygon(*[value * unit for point in points for value in point],
-                              fill=color, outline=color)
+    unit = size / 30
+    for angle in (22, 202):
+        canvas.create_arc(5 * unit, 5 * unit, 25 * unit, 25 * unit, start=angle, extent=152,
+                          style="arc", outline="#ffffff", width=1.7 * unit)
+    for points in ((20, 11, 25, 13, 25, 8), (5, 17, 10, 19, 5, 22)):
+        canvas.create_polygon(*(v * unit for v in points), fill="#ffffff", outline="")
+    for points in ((13, 13, 10, 15, 13, 17), (17, 13, 20, 15, 17, 17)):
+        canvas.create_line(*(v * unit for v in points), fill="#dedbff", width=1.2 * unit, capstyle="round")
+    if sys.platform == "darwin":
+        native_view = None
+
+        def release_view(event=None):
+            nonlocal native_view
+            if native_view:
+                _objc_send(native_view, "removeFromSuperview", restype=None)
+                _objc_send(native_view, "release", restype=None)
+                native_view = None
+
+        def place_view(event=None):
+            nonlocal native_view
+            window = canvas.winfo_toplevel()
+            if not canvas.winfo_ismapped():
+                return
+            try:
+                native = _window_with_title(window.title())
+                if not native:
+                    return
+                content = _objc_send(native, "contentView")
+                if native_view is None:
+                    path = str(Path(__file__).resolve().parent / "assets" / "app-icon.png")
+                    source = _objc_send(_objc().objc_getClass(b"NSString"), "stringWithUTF8String:",
+                                        path.encode("utf-8"), argtypes=(ctypes.c_char_p,))
+                    picture = _objc_send(_objc_send(_objc().objc_getClass(b"NSImage"), "alloc"),
+                                         "initWithContentsOfFile:", source, argtypes=(ctypes.c_void_p,))
+                    if not picture:
+                        return
+                    native_view = _objc_send(_objc_send(_objc().objc_getClass(b"NSImageView"), "alloc"), "init")
+                    _objc_send(native_view, "setImage:", picture, argtypes=(ctypes.c_void_p,), restype=None)
+                    _objc_send(picture, "release", restype=None)
+                    if not native_view:
+                        return
+                    _objc_send(native_view, "setImageScaling:", 3, argtypes=(ctypes.c_long,), restype=None)
+                    # Cocoa 使用左下角原点时，让下边距随窗口高度伸缩，图标保持贴近顶部。
+                    flipped = _objc_send(content, "isFlipped", restype=ctypes.c_bool)
+                    _objc_send(native_view, "setAutoresizingMask:", 32 if flipped else 8,
+                               argtypes=(ctypes.c_ulong,), restype=None)
+                    _objc_send(content, "addSubview:", native_view, argtypes=(ctypes.c_void_p,), restype=None)
+                # PNG 自带透明外缘，补回边距后，实际紫色底板仍占原来的 size 像素。
+                extent = round(size * 1.17)
+                inset = (extent - size) / 2
+                x = canvas.winfo_rootx() - window.winfo_rootx() - inset
+                y = canvas.winfo_rooty() - window.winfo_rooty() - inset
+                if not _objc_send(content, "isFlipped", restype=ctypes.c_bool):
+                    y = window.winfo_height() - y - extent
+                _objc_send(native_view, "setFrame:", _NSRect(x, y, extent, extent),
+                           argtypes=(_NSRect,), restype=None)
+                canvas.delete("all")
+            except (AttributeError, OSError, tk.TclError):
+                release_view()
+
+        canvas.bind("<Map>", place_view, add="+")
+        canvas.bind("<Configure>", place_view, add="+")
+        canvas.bind("<Unmap>", release_view, add="+")
+        canvas.bind("<Destroy>", release_view, add="+")
     return canvas
 
 
-def draw_glow(canvas, width, height, radius, color, background, offset=3, spread=8):
-    """在按钮下方画一层向下偏移的柔光；由外向内逐层加深，模拟半透明投影。"""
-    canvas.delete("all")
-    for step in range(spread):
-        ratio = 0.92 - 0.74 * step / max(1, spread - 1)
-        fill = blend_color(color, background, ratio)
-        points = rounded_points(width, height - offset, step, radius - step)
-        points = [value + (offset if index % 2 else 0) for index, value in enumerate(points)]
-        canvas.create_polygon(points, smooth=True, splinesteps=24, fill=fill, outline=fill)
-
-
-def empty_state_icon(parent, width, height, *, background, line="#d2d4da", glyph="#9a9da5"):
-    """日志空状态插画：蛇形虚线路径两端带圆环，中间保留循环箭头，占满 90×48 画布。"""
-    canvas = tk.Canvas(parent, width=width, height=height, background=background,
-                       highlightthickness=0, takefocus=False)
-    scale_x, scale_y = width / 90, height / 48
-    stroke = 1.2
-
-    def sx(value):
-        return value * scale_x
-
-    def sy(value):
-        return value * scale_y
-
-    # 顶部与底部横线、中段横线，以及两个半圆拐弯，位置按设计稿测量。
-    top_y, mid_y, bottom_y = 3.75, 23.35, 44.1
-    right_x, left_x, radius = 59.5, 29.3, 9.8
-    line_points = [sx(11.8), sy(top_y), sx(right_x), sy(top_y)]
-    canvas.create_line(*line_points, fill=line, width=stroke, dash=(3, 3), capstyle="round")
-    mid = [sx(right_x), sy(mid_y), sx(left_x), sy(mid_y)]
-    canvas.create_line(*mid, fill=line, width=stroke, dash=(3, 3), capstyle="round")
-    bottom = [sx(left_x), sy(bottom_y), sx(79.5), sy(bottom_y)]
-    canvas.create_line(*bottom, fill=line, width=stroke, dash=(3, 3), capstyle="round")
-
-    def arc_points(cx, cy, r, start, end, steps=14):
-        return [
-            (sx(cx + r * math.cos(math.radians(start + (end - start) * index / steps))),
-             sy(cy + r * math.sin(math.radians(start + (end - start) * index / steps))))
-            for index in range(steps + 1)
-        ]
-
-    right_arc = arc_points(right_x, (top_y + mid_y) / 2, radius, -90, 90)
-    canvas.create_line(*[value for point in right_arc for value in point], fill=line, width=stroke,
-                       dash=(3, 3), capstyle="round")
-    left_arc = arc_points(left_x, (mid_y + bottom_y) / 2, radius, 270, 90, 18)
-    canvas.create_line(*[value for point in left_arc for value in point], fill=line, width=stroke,
-                       dash=(3, 3), capstyle="round")
-    for cx, cy in ((3.7, 3.7), (85.5, 44.1)):
-        canvas.create_oval(sx(cx - 3.0), sy(cy - 3.0), sx(cx + 3.0), sy(cy + 3.0),
-                           outline=line, width=1.4, fill=background)
-
-    # 中间循环箭头：上下两条圆弧带单向箭头，位置与虚线中段对齐。
-    cx, cy, r = 44.6, 23.45, 6.4
-    for start, end in ((195, 348), (15, 168)):
-        points = []
-        steps = 16
-        for index in range(steps + 1):
-            angle = math.radians(start + (end - start) * index / steps)
-            points += [sx(cx + r * math.cos(angle)), sy(cy + r * math.sin(angle))]
-        canvas.create_line(*points, fill=glyph, width=1.7, capstyle="round",
-                           arrow="last", arrowshape=(5, 6, 3))
-    return canvas
+def empty_state_icon(parent, width=44, height=44, *, background, fill="#f4f2fa",
+                     border="#eae6f5", glyph="#8e83bd"):
+    """日志空状态图标：柔和圆角底板内居中显示对称同步箭头。"""
+    badge = RoundedPanel(parent, background=background, fill=fill, border=border, padding=11, radius=12)
+    vector_icon(badge.content, max(18, min(width, height) - 24), background=fill, kind="sync", color=glyph).pack()
+    return badge
 
 
 def button_style(style, master, name, *, fill, border, foreground, hover, canvas_background, font=None,
                  disabled=None, disabled_foreground="#9aa0b0", focus_border="#6a5cf5",
-                 gradient=None, hover_gradient=None, gradient_width=410, image_height=26, radius=10):
+                 gradient=None, hover_gradient=None, image_height=26, radius=10):
     """为 ttk.Button 换上可伸缩背景，保留系统按钮的焦点和键盘操作。
 
     disabled 传入 (填充, 描边) 时用于深色侧栏，避免禁用态继续使用浅灰底。
-    gradient 传入 (起色, 止色) 时改用横向渐变底图，hover_gradient 同理。
-    image_height 是底图高度，决定按钮最小高度（图片高度加两倍边框）。
+    纵向渐变仅沿水平方向平铺，窗口变宽时不会出现重复色带。
     """
     colors = (
         (fill, border), disabled or ("#e6e4ef", "#dbd8e8"), (hover, border),
         (hover, border), (fill, focus_border),
     )
-    if gradient is None:
-        images = [_rounded_image(master, face, edge, canvas_background, image_height, radius)
-                  for face, edge in colors]
-    else:
-        active = hover_gradient or gradient
-        images = [
-            _gradient_image(master, gradient_width, *gradient, canvas_background, image_height, radius),
-            _rounded_image(master, *colors[1], canvas_background, image_height, radius),
-            _gradient_image(master, gradient_width, *active, canvas_background, image_height, radius),
-            _gradient_image(master, gradient_width, *active, canvas_background, image_height, radius),
-            _gradient_image(master, gradient_width, *gradient, canvas_background, image_height, radius),
-        ]
+    image_height = max(image_height, radius * 2 + 1)
+    active = hover_gradient or gradient
+    images = [_rounded_image(master, face, edge, canvas_background, image_height, radius, shades)
+              for (face, edge), shades in zip(colors, (gradient, None, active, active, gradient))]
     element = name.replace(".", "_") + ".surface"
     style.element_create(
         element, "image", images[0], ("disabled", images[1]), ("pressed", images[2]),
-        ("active", images[3]), ("focus", images[4]), border=8, sticky="nsew",
+        ("focus", images[4]), ("active", images[3]), border=(radius, (image_height - 1) // 2),
+        padding=(8, 1) if name == "Side.TButton" else 8, sticky="nsew",
     )
     style.layout(name, [(element, {"sticky": "nsew", "children": [
         ("Button.padding", {"sticky": "nsew", "children": [("Button.label", {"sticky": "nsew"})]}),
@@ -445,7 +553,7 @@ def entry_style(style, master, name, *, background, fill, border, foreground, fo
     images = [_rounded_image(master, fill, color, background, image_height, radius)
               for color in (border, focus_border)]
     element = name.replace(".", "_") + ".field"
-    style.element_create(element, "image", images[0], ("focus", images[1]), border=8, sticky="nsew")
+    style.element_create(element, "image", images[0], ("focus", images[1]), border=radius, padding=8, sticky="nsew")
     style.layout(name, [(element, {"sticky": "nsew", "children": [
         ("Entry.padding", {"sticky": "nsew", "children": [("Entry.textarea", {"sticky": "nsew"})]}),
     ]})])
@@ -499,9 +607,9 @@ def attach_tooltip(widget, text_getter, *, typeface):
         window.geometry(f"+{max(0, x)}+{max(0, y)}")
         state["window"] = window
 
-    widget.bind("<Enter>", lambda event: (hide(), state.update(after=widget.after(650, show))))
-    widget.bind("<Leave>", hide)
-    widget.bind("<Destroy>", hide)
+    widget.bind("<Enter>", lambda event: (hide(), state.update(after=widget.after(650, show))), add="+")
+    for sequence in ("<Leave>", "<Button-1>", "<Unmap>", "<Destroy>"):
+        widget.bind(sequence, hide, add="+")
 
 
 def wrap_two_lines(text, typeface, width):
@@ -601,10 +709,10 @@ class ProjectList(ttk.Frame):
     """使用原生按钮展示项目，统一圆角选中态、键盘操作和长名称提示。"""
 
     def __init__(self, parent, *, background, color, typeface, on_select, on_remove=None,
-                 selected_color=None, selected_fill="#ffffff", hover_fill="#e9e8f6",
+                 selected_color=None, selected_typeface=None, selected_fill="#ffffff", hover_fill="#e9e8f6",
                  selected_hover_fill="#fbfaff", dot_color="#1fa04c", icon_kind="folder",
-                 selected_icon_kind=None, halo="#ece8fb", icon_size=18, selected_icon_size=20,
-                 icon_padx=10, selected_icon_padx=10, icon_gap=16, text_reserve=64):
+                 selected_icon_kind=None, halo="#ece8fb", icon_size=16, selected_icon_size=16,
+                 icon_padx=11, selected_icon_padx=11, icon_gap=9, text_reserve=42, row_pady=3):
         super().__init__(parent, style="Side.TFrame")
         self.background = background
         self.icon_color = color
@@ -620,7 +728,9 @@ class ProjectList(ttk.Frame):
         self.selected_icon_padx = selected_icon_padx
         self.icon_gap = icon_gap
         self.text_reserve = text_reserve
+        self.row_pady = row_pady
         self.typeface = typeface
+        self.selected_typeface = selected_typeface or typeface
         self.on_select = on_select
         # 为 None 时项目行不提供移除入口。
         self.on_remove = on_remove
@@ -647,12 +757,17 @@ class ProjectList(ttk.Frame):
         self.canvas.bind("<MouseWheel>", self.scroll_wheel)
 
     def set_rows(self, rows, selected, statuses=None):
-        """rows 中保留完整名称与路径，只对按钮上的可见文本做省略。"""
+        """rows 支持 (名称, 路径) 或 (名称, 路径, 图标类型)，完整值保留用于操作和提示。"""
         self.hide_tooltip()
         for button in self.buttons:
             button.destroy()
-        self.rows, self.buttons, self.icons, self.selected = rows, [], [], selected
-        for index, (name, path) in enumerate(rows):
+        normalized = [
+            (item[0], item[1], item[2] if len(item) > 2 else self.icon_kind)
+            for item in rows
+        ]
+        self.rows = [(name, path) for name, path, _ in normalized]
+        self.buttons, self.icons, self.selected = [], [], selected
+        for index, (name, path, row_icon) in enumerate(normalized):
             chosen = path == selected
             selected_fill, hover_fill, selected_hover_fill = self.row_fills
             row_fill = selected_fill if chosen else self.background
@@ -662,18 +777,17 @@ class ProjectList(ttk.Frame):
                 style="SelectedProject.TButton" if chosen else "Project.TButton",
                 command=lambda value=path: self.on_select(value),
             )
-            button.grid(row=index, column=0, sticky="ew", pady=(0, 9))
-            # 文件夹图标改用矢量叠加，Retina 下不会因位图放大而发糊；选中行换成带光晕的圆点。
+            button.grid(row=index, column=0, sticky="ew", pady=(0, self.row_pady))
             if chosen and self.selected_icon_kind:
                 kind, size, padx = self.selected_icon_kind, self.selected_icon_size, self.selected_icon_padx
             else:
-                kind, size, padx = self.icon_kind, self.icon_size, self.icon_padx
+                kind, size, padx = row_icon, self.icon_size, self.icon_padx
             icon = ButtonIcon(
                 button, kind, size=size,
                 color=self.selected_icon_color if chosen else self.icon_color,
-                font=self.typeface, bg=row_fill, hover_bg=row_hover, padx=padx,
+                font=self.selected_typeface if chosen else self.typeface, bg=row_fill, hover_bg=row_hover, padx=padx,
                 gap=self.icon_gap - (size - self.icon_size), anchor="w", halo=self.halo,
-                offset_y=0 if (chosen and self.selected_icon_kind) else -1,
+                offset_y=0,
             )
             # 绿点只标记本次打开期间真实同步成功过的项目，不猜测历史状态。
             if statuses and statuses.get(path):
@@ -681,7 +795,6 @@ class ProjectList(ttk.Frame):
                     button, text="●", foreground=self.dot_color, background=row_fill,
                     font=(self.typeface.actual("family"), 8),
                 ).place(relx=1.0, x=-11, rely=0.5, anchor="e")
-            button.bind("<Configure>", lambda event: self.fit_names(), add="+")
             button.bind("<Enter>", lambda event, item=index: self.schedule_tooltip(item), add="+")
             button.bind("<Leave>", lambda event: self.hide_tooltip(), add="+")
             button.bind("<FocusIn>", lambda event, value=path: self.ensure_selected_visible(value), add="+")
@@ -693,6 +806,8 @@ class ProjectList(ttk.Frame):
                 # macOS 右键（含 Control＋单击）报 Button-2，Windows 为 Button-3；直接走确认框。
                 for sequence in ("<Button-2>", "<Button-3>", "<Delete>", "<BackSpace>"):
                     button.bind(sequence, lambda event, value=path: self.request_remove(value))
+                    if sequence.startswith("<Button"):
+                        icon.canvas.bind(sequence, lambda event, value=path: self.request_remove(value))
             button.state(("!disabled",) if self.enabled else ("disabled",))
             self.buttons.append(button)
             self.icons.append(icon)
@@ -718,8 +833,8 @@ class ProjectList(ttk.Frame):
     def fit_names(self):
         for (name, _), button, icon in zip(self.rows, self.buttons, self.icons):
             # 为左侧图标、右侧状态点、间距和焦点边框预留空间，不能只按文字宽度截取。
-            available = max(20, button.winfo_width() - self.text_reserve)
-            button.configure(text=ellipsize(name, self.typeface, available))
+            available = max(20, self.canvas.winfo_width() - self.text_reserve)
+            button.configure(text=ellipsize(name, icon.font, available))
             icon.layout()
 
     def state(self, statespec=None):
@@ -825,6 +940,9 @@ class ToggleSwitch(tk.Canvas):
         self.on_color, self.off_color, self.knob_color = on_color, off_color, knob_color
         self.width, self.height = width, height
         self.enabled = True
+        self.hover = False
+        self.bind("<Enter>", lambda event: self.set_hover(True))
+        self.bind("<Leave>", lambda event: self.set_hover(False))
         self.bind("<Button-1>", self.invoke)
         self.bind("<space>", self.invoke)
         self.bind("<Return>", self.invoke)
@@ -833,10 +951,15 @@ class ToggleSwitch(tk.Canvas):
         variable.trace_add("write", lambda *args: self.draw())
         self.draw()
 
+    def set_hover(self, hover):
+        """鼠标停留时加深开启态轨道，保留白色滑块与键盘焦点描边。"""
+        self.hover = hover
+        self.draw()
+
     def invoke(self, event=None):
         if self.enabled:
             self.variable.set(not self.variable.get())
-        self.focus_set()
+            self.focus_set()
         return "break"
 
     def state(self, statespec=None):
@@ -846,7 +969,7 @@ class ToggleSwitch(tk.Canvas):
                 self.enabled = False
             elif "!disabled" in statespec:
                 self.enabled = True
-            self.configure(cursor="hand2" if self.enabled else "arrow")
+            self.configure(cursor="hand2" if self.enabled else "arrow", takefocus=self.enabled)
             self.draw()
         return ()
 
@@ -856,7 +979,8 @@ class ToggleSwitch(tk.Canvas):
         self.delete("all")
         on = bool(self.variable.get())
         if self.enabled:
-            track, knob = (self.on_color, self.knob_color) if on else (self.off_color, self.knob_color)
+            active = blend_color(self.on_color, "#000000", 0.08) if self.hover else self.on_color
+            track, knob = (active, self.knob_color) if on else (self.off_color, self.knob_color)
         else:
             track, knob = ("#c9c3e8" if on else "#ebe8f2"), "#f7f6fb"
         width, height = self.width, self.height
@@ -892,7 +1016,7 @@ class CheckItem(tk.Frame):
         self.label = tk.Label(self, text=text, background=background, foreground=foreground,
                               font=typeface, cursor="hand2")
         self.label.pack(side="left", padx=(8, 0))
-        for widget in (self.canvas, self.label):
+        for widget in (self, self.canvas, self.label):
             widget.bind("<Button-1>", self.invoke)
         self.canvas.bind("<space>", self.invoke)
         self.canvas.bind("<Return>", self.invoke)
@@ -904,7 +1028,7 @@ class CheckItem(tk.Frame):
     def invoke(self, event=None):
         if self.enabled:
             self.variable.set(not self.variable.get())
-        self.canvas.focus_set()
+            self.canvas.focus_set()
         return "break"
 
     def state(self, statespec=None):
@@ -913,7 +1037,7 @@ class CheckItem(tk.Frame):
                 self.enabled = False
             elif "!disabled" in statespec:
                 self.enabled = True
-            self.canvas.configure(cursor="hand2" if self.enabled else "arrow")
+            self.canvas.configure(cursor="hand2" if self.enabled else "arrow", takefocus=self.enabled)
             self.label.configure(
                 cursor="hand2" if self.enabled else "arrow",
                 foreground=self.foreground if self.enabled else "#9a95ab",
@@ -939,8 +1063,7 @@ class CheckItem(tk.Frame):
             self.canvas.create_line(5, 9.4, 8, 12.4, 13.5, 5.6, fill=mark, width=2,
                                     capstyle="round", joinstyle="round")
         if self.canvas.focus_get() is self.canvas:
-            ring = (-1, 5, -1, 19, -1, 13, -1, 5, 5, -1, 13, -1, 19, -1, 13, -1, 5, -1)
-            self.canvas.create_polygon(ring, smooth=True, splinesteps=12, fill="", outline="#8b7ff7", width=1.2)
+            self.canvas.create_polygon(points, smooth=True, splinesteps=12, fill="", outline="#5949e5", width=2)
 
 
 _STROKE = 2.0
@@ -948,28 +1071,28 @@ _STROKE = 2.0
 
 _ICONS = {
     "folder": [
-        ("poly", [(2, 21), (2, 3.5), (8.2, 3.5), (10.6, 6.8), (22, 6.8), (22, 21)], True),
-        ("line", 2, 11.2, 22, 11.2),
+        ("poly", [(2.5, 19), (2.5, 6), (4, 4.8), (9.2, 4.8), (11.2, 7.2), (20, 7.2),
+                  (21.5, 8.4), (21.5, 19), (20, 20.2), (4, 20.2)], True),
     ],
-    "search": [("ring", 10.5, 10.5, 6), ("line", 15, 15, 20, 20)],
+    "search": [("ring", 10.5, 10.5, 6.2), ("line", 15.2, 15.2, 20, 20)],
     "branch": [
         ("ring", 6, 5, 2.5), ("ring", 6, 19, 2.5), ("ring", 16, 5, 2.5),
-        ("line", 6, 7.5, 6, 16.5), ("arc", 6, 9, 10, 0, 90),
+        ("line", 6, 7.5, 6, 16.5), ("line", 16, 7.5, 16, 9), ("arc", 6, 9, 10, 0, 90),
     ],
-    "info": [("ring", 12, 12, 9), ("dot", 12, 7.5, 1.3), ("line", 12, 11, 12, 16.5)],
+    "info": [("ring", 12, 12, 9), ("dot", 12, 7.6, 1.25), ("line", 12, 11.2, 12, 16.5)],
     "terminal": [
-        ("poly", [(3, 4), (21, 4), (21, 20), (3, 20)], True),
-        ("poly", [(7, 9), (10, 12), (7, 15)], False), ("line", 12, 15, 16, 15),
+        ("poly", [(4.5, 17.5), (10.5, 11.5), (4.5, 5.5)], False),
+        ("line", 12, 18.5, 20, 18.5),
     ],
     "layers": [
         ("poly", [(12, 2.5), (20.5, 7), (12, 11.5), (3.5, 7)], True),
         ("poly", [(3.5, 12), (12, 16.5), (20.5, 12)], False),
         ("poly", [(3.5, 16), (12, 20.5), (20.5, 16)], False),
     ],
-    "eye": [("arc", 11, 17.5, 9.5, 223, 317), ("arc", 11, 4.5, 9.5, 43, 137), ("dot", 11, 11, 2.4)],
+    "eye": [("arc", 12, 16, 11, 201, 339), ("arc", 12, 8, 11, 21, 159), ("ring", 12, 12, 3)],
     "eye-off": [
-        ("arc", 11, 17.5, 9.5, 223, 317), ("arc", 11, 4.5, 9.5, 43, 137),
-        ("dot", 11, 11, 2.4), ("line", 3, 19, 19, 3),
+        ("arc", 12, 16, 11, 201, 339), ("arc", 12, 8, 11, 21, 159),
+        ("ring", 12, 12, 3), ("line", 3, 21, 21, 3),
     ],
     "sliders": [
         ("line", 3, 5.8, 13.4, 5.8), ("ring", 15.7, 5.8, 2.3), ("line", 18, 5.8, 21, 5.8),
@@ -1025,16 +1148,34 @@ _ICONS = {
         ("arc", 12, 12, 9, 180, 42.9), ("line", 18.74, 18.26, 21, 16), ("poly", [(16, 16), (21, 16), (21, 21)], False),
     ],
     "swap": [
-        ("line", 4, 8, 20, 8), ("poly", [(16, 4), (20, 8), (16, 12)], False),
-        ("line", 20, 16, 4, 16), ("poly", [(8, 12), (4, 16), (8, 20)], False),
+        ("line", 4, 12, 20, 12),
+        ("poly", [(8, 8), (4, 12), (8, 16)], False),
+        ("poly", [(16, 8), (20, 12), (16, 16)], False),
+    ],
+    "cloud-outline": [
+        ("arc", 17, 14, 5, 90, -100),
+        ("arc", 11, 10, 6, -5, -195),
+        ("arc", 6.5, 14.5, 4.5, 255, 90),
+        ("line", 6.5, 19, 17, 19),
     ],
     "cloud-up": [
-        ("arc", 15, 12, 5, 42.5, -59), ("line", 18, 7, 16.74, 7), ("arc", 9, 9, 8, -14.5, -231.3),
-        ("line", 12, 13, 12, 21), ("poly", [(8, 17), (12, 13), (16, 17)], False),
+        ("arc", 17.5, 13.5, 4.2, 55, -80),
+        ("arc", 10.2, 10.2, 6.5, -18, -205),
+        ("arc", 7.2, 14.6, 3.8, 195, 112),
+        ("line", 12, 12.8, 12, 21), ("poly", [(8.4, 16.4), (12, 12.8), (15.6, 16.4)], False),
     ],
     "cloud-down": [
-        ("arc", 15, 12, 5, 42.5, -59), ("line", 18, 7, 16.74, 7), ("arc", 9, 9, 8, -14.5, -231.3),
-        ("line", 12, 13, 12, 21), ("poly", [(8, 17), (12, 21), (16, 17)], False),
+        ("arc", 17.5, 13.5, 4.2, 55, -80),
+        ("arc", 10.2, 10.2, 6.5, -18, -205),
+        ("arc", 7.2, 14.6, 3.8, 195, 112),
+        ("line", 12, 12.8, 12, 21), ("poly", [(8.4, 17.4), (12, 21), (15.6, 17.4)], False),
+    ],
+    "lock": [
+        ("poly", [(5, 11), (19, 11), (20, 12), (20, 19), (19, 20), (5, 20), (4, 19), (4, 12)], True),
+        ("arc", 12, 9, 4, 180, 360), ("line", 8, 9, 8, 11), ("line", 16, 9, 16, 11),
+    ],
+    "check": [
+        ("poly", [(5, 12.5), (10, 17.5), (19.5, 7)], False),
     ],
     "chevron-right": [("poly", [(9, 6), (15, 12), (9, 18)], False)],
     "arrow-right": [("line", 5, 12, 19, 12), ("poly", [(13, 6), (19, 12), (13, 18)], False)],
@@ -1088,12 +1229,9 @@ def _draw_path(canvas, ops, s, color, offset=(0, 0)):
                                fill=color, outline="")
         else:
             _, cx, cy, r, a0, a1 = op
-            steps = max(6, int(abs(a1 - a0) / 3))
-            flat = []
-            for index in range(steps + 1):
-                angle = math.radians(a0 + (a1 - a0) * index / steps)
-                flat += [ox + (cx + r * math.cos(angle)) * s, oy + (cy + r * math.sin(angle)) * s]
-            canvas.create_line(*flat, fill=color, width=width, capstyle="round", joinstyle="round")
+            # Tk 的弧度方向与图标坐标相反，使用原生圆弧避免短折线在小图标上出现锯齿。
+            canvas.create_arc((cx - r) * s + ox, (cy - r) * s + oy, (cx + r) * s + ox, (cy + r) * s + oy,
+                              start=-a0, extent=a0 - a1, outline=color, width=width, style="arc")
 
 
 def _draw_cloud(canvas, s, color, direction):
@@ -1163,7 +1301,6 @@ class ButtonIcon:
         self.color, self.font, self.gap, self.direction = color, font, gap, direction
         self.bg, self.hover_bg, self.padx, self.anchor = bg, hover_bg, padx, anchor
         self.halo = halo
-        self.background_at = None
         self.left = padx
         # 全透明占位图只占宽度参与布局，高度不超过文字行高，避免放大图标撑高按钮。
         spacer_height = max(1, min(size, font.metrics("linespace")))
@@ -1180,11 +1317,17 @@ class ButtonIcon:
 
     def paint_background(self, hover):
         """图标底色跟随按钮当前状态；渐变按钮按图标所在位置取色，不留色块。"""
-        if self.background_at is not None and self.button.winfo_width() > 1:
-            color = self.background_at(self.left + self.size / 2, self.button.winfo_width(), hover)
+        color = self.hover_bg if hover else self.bg
+        self.canvas.delete("background")
+        if isinstance(color, tuple):
+            height = max(self.size, self.button.winfo_height())
+            top = (height - self.size) // 2 + self.offset_y
+            for row in range(self.size):
+                shade = blend_color(*color, (top + row) / (height - 1))
+                self.canvas.create_rectangle(0, row, self.size, row + 1, fill=shade, outline="", tags="background")
+            self.canvas.tag_lower("background")
         else:
-            color = self.hover_bg if hover else self.bg
-        self.canvas.configure(background=color)
+            self.canvas.configure(background=color)
 
     def layout(self):
         width, height = self.button.winfo_width(), self.button.winfo_height()
@@ -1205,12 +1348,12 @@ class ButtonIcon:
     def set_color(self, color):
         self.color = color
         _paint_icon(self.canvas, self.size, self.kind, color, self.direction, self.halo)
+        self.paint_background(False)
 
-    def set_background(self, bg, hover_bg=None, background_at=None):
+    def set_background(self, bg, hover_bg=None):
         """禁用或恢复按钮时同步图标底色，避免灰底上残留彩色方块。"""
         self.bg = bg
         self.hover_bg = hover_bg or bg
-        self.background_at = background_at
         self.paint_background(False)
 
     def set_icon(self, kind):
