@@ -3,6 +3,8 @@
 import os
 import subprocess
 
+from zfile_sync.core.errors import SyncError
+
 
 # 这些变量可能让 Git 跳出界面选中的仓库，或改用另一处索引和对象库。
 REPOSITORY_ENV = (
@@ -11,10 +13,6 @@ REPOSITORY_ENV = (
     "GIT_INDEX_FILE", "GIT_NO_REPLACE_OBJECTS", "GIT_REPLACE_REF_BASE", "GIT_PREFIX", "GIT_SHALLOW_FILE",
     "GIT_COMMON_DIR",
 )
-
-
-class SyncError(Exception):
-    """可直接展示的同步失败原因。"""
 
 
 def run_git(*args, check=True, repository=None):

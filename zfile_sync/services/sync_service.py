@@ -1,61 +1,17 @@
-"""把桌面窗口选择的目录与连接配置传给同步流程。"""
+"""复核同步目标并分派到 Git bundle 或普通文件夹传输。"""
 
-import hashlib
-import os
 from http.client import HTTPException
 from pathlib import Path
 
-from bundle_git import SyncError, current_ref, run_git
-from folder_sync import receive as receive_folder
-from folder_sync import transfer as transfer_folder
-from folder_sync import upload as upload_folder
-from sync_bundle import KIND_FOLDER, KIND_GIT, receive, transfer, upload, validate_project
-from zfile import LoginRequired, ZFile
-
-DEFAULT_SITE = "http://zfile.example.com:2020"
-DEFAULT_STORAGE = "yun"
-DEFAULT_FOLDER = "/your-folder"
-DEFAULT_SIDE = "windows" if os.name == "nt" else "mac"
-
-
-def find_repository(directory):
-    """允许从仓库子目录添加项目，并统一保存解析后的工作区根路径。"""
-    if not Path(directory).is_dir():
-        raise SyncError("请先选择一个本地文件夹。")
-    result = run_git("rev-parse", "--show-toplevel", check=False, repository=directory)
-    if result.returncode:
-        raise SyncError("所选文件夹不在 Git 工作区内，请选择已有的项目仓库。")
-    return Path(result.stdout.rstrip("\r\n")).resolve()
-
-
-def inspect_folder(directory):
-    """普通文件夹项目不依赖 Git，只需要一个可访问的本地目录。"""
-    path = Path(directory)
-    if not path.is_dir():
-        raise SyncError("所选文件夹已不存在，请重新核对项目目录。")
-    return path.resolve()
-
-
-def inspect_repository(directory):
-    """返回所选文件夹所在 Git 工作区的根路径和当前分支。"""
-    repository = find_repository(directory)
-    ref = current_ref(repository)
-    if not ref.startswith("refs/heads/"):
-        raise SyncError("当前未检出分支。请先在 Git 中切换到要同步的分支。")
-    result = run_git("show-ref", "--verify", "--hash", ref, check=False, repository=repository)
-    if result.returncode:
-        raise SyncError("当前分支还没有提交。请先提交代码，或选择已有提交的项目。")
-    return repository, ref.removeprefix("refs/heads/")
-
-
-def default_project_name(repository):
-    """保留已有的同步名称，目录名含空格或中文时使用两端可复现的名称。"""
-    name = Path(repository).name
-    try:
-        validate_project(name)
-    except SyncError:
-        return "project-" + hashlib.sha256(name.encode("utf-8")).hexdigest()[:12]
-    return name
+from zfile_sync.core.constants import DEFAULT_SIDE, KIND_FOLDER, KIND_GIT
+from zfile_sync.core.errors import SyncError
+from zfile_sync.core.projects import default_project_name, validate_project
+from zfile_sync.infra.zfile_client import LoginRequired, ZFile
+from zfile_sync.services.repository import inspect_folder, inspect_repository
+from zfile_sync.transfer.bundle import receive, transfer, upload
+from zfile_sync.transfer.folder import receive as receive_folder
+from zfile_sync.transfer.folder import transfer as transfer_folder
+from zfile_sync.transfer.folder import upload as upload_folder
 
 
 def _open_client(site, storage, folder, *, username, password, folder_password, token, progress, token_changed):

@@ -9,8 +9,10 @@ from pathlib import Path
 from tempfile import TemporaryDirectory, mkdtemp
 from zipfile import ZIP_DEFLATED, BadZipFile, ZipFile
 
-from bundle_git import SyncError
-from sync_bundle import sha256_file, validate_project
+from zfile_sync.core.checksum import sha256_file
+from zfile_sync.core.errors import SyncError
+from zfile_sync.core.projects import validate_project
+from zfile_sync.transfer.common import download_verified, find_file, publish_manifest, write_manifest
 
 
 MANIFEST_FORMAT = "zfile-folder-sync-v1"
@@ -101,24 +103,12 @@ def upload(zfile, path, project, side, *, directory=None, progress=print):
         "format": MANIFEST_FORMAT, "project": project, "side": side,
         "size": path.stat().st_size, "sha256": sha256_file(path), "files": count,
     }
-    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    manifest_size = manifest_path.stat().st_size
+    manifest_size = write_manifest(manifest_path, manifest)
     progress(f"正在上传 {count} 个文件（{human_size(total)}）…")
-    zfile.upload(path, name)
-    # 数据先传完，再发布对应摘要；中断或并发覆盖时，拉取校验会拒绝不一致的文件。
-    zfile.upload(manifest_path, manifest_name)
-    # 远端目录实际可见且大小一致后才报告完成，防止误把空响应当成上传成功。
-    progress("正在确认远端文件…")
-    files = zfile.list_files()
-    uploaded = next((item for item in files if item.get("name") == name), None)
-    published = next((item for item in files if item.get("name") == manifest_name), None)
-    if (
-        uploaded is None or uploaded.get("size") != manifest["size"]
-        or published is None or published.get("size") != manifest_size
-    ):
-        raise SyncError("文件已发送，但远端目录尚未确认文件和大小。请刷新 ZFile 目录核对后再操作。")
-    if read_manifest(zfile, published, manifest_path, project) != manifest:
-        raise SyncError("远端同步包已被其他上传更新，请重新核对后操作。")
+    publish_manifest(
+        zfile, path, name, manifest_path, manifest_name, manifest, manifest_size,
+        project, read_manifest, progress,
+    )
     progress(f"已上传 {count} 个文件（{human_size(total)}），文件名 {name}。")
 
 
@@ -219,8 +209,8 @@ def receive(zfile, path, project, side, *, directory=None, progress=print):
     progress("正在查找另一台电脑上传的文件夹包…")
     files = zfile.list_files()
     name, manifest_name = archive_names(project)
-    manifest_item = next((item for item in files if item.get("name") == manifest_name), None)
-    item = next((item for item in files if item.get("name") == name), None)
+    manifest_item = find_file(files, manifest_name)
+    item = find_file(files, name)
     if manifest_item is None:
         if item is not None:
             raise SyncError("共享包缺少校验说明，请等待发送端上传完成或重新上传。")
@@ -232,17 +222,11 @@ def receive(zfile, path, project, side, *, directory=None, progress=print):
     if item is None or item.get("size") != manifest["size"]:
         raise SyncError("共享包尚未发布完整，请等待发送端上传完成后重试。")
     progress(f"正在下载 {name}（{human_size(manifest['size'])}）。")
-    zfile.download(item, path)
-    # 部分上传、截断下载或错误响应都不能进入解压流程。
-    if sha256_file(path) != manifest["sha256"]:
-        raise SyncError("文件夹包校验失败。请确认对端上传已完成，再重新拉取。")
-    latest = next((item for item in zfile.list_files() if item.get("name") == manifest_name), None)
-    # 固定文件名可被覆盖，解压前重新确认说明，防止读到跨次上传混合的数据。
-    if (
-        path.stat().st_size != manifest["size"] or latest is None
-        or read_manifest(zfile, latest, manifest_path, project) != manifest
-    ):
-        raise SyncError("同步包在下载期间已更新，请重新拉取；本地文件未改动。")
+    download_verified(
+        zfile, item, path, manifest["sha256"], manifest, manifest_name, manifest_path, project, read_manifest,
+        hash_error="文件夹包校验失败。请确认对端上传已完成，再重新拉取。",
+        changed_error="同步包在下载期间已更新，请重新拉取；本地文件未改动。",
+    )
     progress(f"正在解压并覆盖 {manifest['files']} 个文件…")
     added, replaced = extract_archive(path, directory)
     progress(f"已拉取 {manifest['files']} 个文件：新增 {added} 个，覆盖 {replaced} 个；本地其他文件保留。")

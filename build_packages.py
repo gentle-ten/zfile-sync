@@ -8,9 +8,51 @@ from pathlib import Path
 
 
 # 两个平台固定共用这一份源码；检查时不读取本机配置或系统凭据。
-RUNTIME_FILES = (
-    "sync_app.py", "desktop_widgets.py", "desktop_sync.py", "desktop_settings.py", "desktop_worker.py",
-    "bundle_git.py", "sync_bundle.py", "folder_sync.py", "zfile.py", "upload.py", "import.py",
+# 根目录只保留启动入口，实现集中在 zfile_sync 包内，按层划分。
+ENTRY_FILES = ("sync_app.py", "upload.py", "import.py")
+PACKAGE_FILES = (
+    "zfile_sync/__init__.py",
+    "zfile_sync/cli.py",
+    "zfile_sync/core/__init__.py",
+    "zfile_sync/core/checksum.py",
+    "zfile_sync/core/connections.py",
+    "zfile_sync/core/constants.py",
+    "zfile_sync/core/errors.py",
+    "zfile_sync/core/models.py",
+    "zfile_sync/core/paths.py",
+    "zfile_sync/core/projects.py",
+    "zfile_sync/core/settings_rules.py",
+    "zfile_sync/infra/__init__.py",
+    "zfile_sync/infra/credentials.py",
+    "zfile_sync/infra/git.py",
+    "zfile_sync/infra/zfile_client.py",
+    "zfile_sync/services/__init__.py",
+    "zfile_sync/services/protocol.py",
+    "zfile_sync/services/repository.py",
+    "zfile_sync/services/settings_store.py",
+    "zfile_sync/services/sync_service.py",
+    "zfile_sync/services/worker.py",
+    "zfile_sync/services/worker_process.py",
+    "zfile_sync/transfer/__init__.py",
+    "zfile_sync/transfer/bundle.py",
+    "zfile_sync/transfer/common.py",
+    "zfile_sync/transfer/folder.py",
+    "zfile_sync/ui/__init__.py",
+    "zfile_sync/ui/app.py",
+    "zfile_sync/ui/branch_menu.py",
+    "zfile_sync/ui/canvas.py",
+    "zfile_sync/ui/graphics.py",
+    "zfile_sync/ui/icons.py",
+    "zfile_sync/ui/native.py",
+    "zfile_sync/ui/settings_dialog.py",
+    "zfile_sync/ui/theme.py",
+    "zfile_sync/ui/widgets.py",
+)
+RUNTIME_FILES = ENTRY_FILES + PACKAGE_FILES
+# 分层前的平铺模块不应再出现，避免同一份实现存在两处。
+LEGACY_FILES = (
+    "desktop_widgets.py", "desktop_sync.py", "desktop_settings.py", "desktop_worker.py",
+    "bundle_git.py", "sync_bundle.py", "folder_sync.py", "zfile.py",
 )
 MAC_SOURCE_FILES = ("mac_launcher.c", "build_macos_launcher.py")
 # 原生 Mach-O 魔数；启动器必须是编译出的程序，SDK 与架构由构建脚本负责。
@@ -43,6 +85,14 @@ def collect_files(root):
     """检查共用源码、资源和两个系统的启动入口，不生成或覆盖运行副本。"""
     names = (*RUNTIME_FILES, *MAC_SOURCE_FILES, *ASSET_FILES, *MAC_FILES, *WINDOWS_FILES,
              "docs/使用说明.md")
+    for name in LEGACY_FILES:
+        if (root / name).exists():
+            raise ValueError(f"存在分层前的平铺模块，请只保留包内实现：{name}")
+    package_files = {path.relative_to(root).as_posix() for path in (root / "zfile_sync").rglob("*.py")}
+    if package_files != set(PACKAGE_FILES):
+        missing = sorted(set(PACKAGE_FILES) - package_files)
+        unlisted = sorted(package_files - set(PACKAGE_FILES))
+        raise ValueError(f"包内源码与显式清单不一致：缺少 {missing}；未登记 {unlisted}")
     files = {}
     for name in names:
         path = root / name
@@ -58,7 +108,7 @@ def collect_files(root):
         raise ValueError("Mac 应用图标格式无效。")
     validate_windows_launcher(files[WINDOWS_FILES[0]])
     resources = root / APP_NAME / "Contents/Resources"
-    if any((resources / name).exists() for name in RUNTIME_FILES):
+    if any((resources / name).exists() for name in RUNTIME_FILES) or (resources / "zfile_sync").exists():
         raise ValueError("Mac 应用内存在另一份运行源码。两个系统应共用根目录源码，请先核对文件。")
     if os.name != "nt" and not (root / MAC_FILES[1]).stat().st_mode & 0o111:
         raise ValueError("Mac 启动器缺少执行权限。")

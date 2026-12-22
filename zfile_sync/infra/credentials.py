@@ -1,230 +1,13 @@
-"""保存项目设置，并用操作系统的凭据库单独保管密码。"""
+"""把登录密码、目录密码和会话令牌交给系统凭据库保管，不写入设置文件或日志。"""
 
 import ctypes
 import hashlib
 import json
-import os
 import sys
-from contextlib import contextmanager
 from ctypes import wintypes
-from dataclasses import asdict, dataclass, field
-from pathlib import Path
-from tempfile import NamedTemporaryFile
-from typing import Optional
-from urllib.parse import urlsplit
 
-from bundle_git import SyncError
-from desktop_sync import DEFAULT_FOLDER, DEFAULT_SITE, DEFAULT_STORAGE
-from sync_bundle import KIND_GIT, PROJECT_KINDS, validate_project
-
-
-@dataclass
-class Connection:
-    site: str = DEFAULT_SITE
-    storage: str = DEFAULT_STORAGE
-    folder: str = DEFAULT_FOLDER
-    username: str = ""
-
-
-@dataclass
-class Project:
-    path: str
-    name: str
-    # 空值表示跟随全局连接设置。
-    connection: Optional[Connection] = None
-    # 旧版设置没有该字段，按 Git 仓库迁移。
-    kind: str = KIND_GIT
-
-
-@dataclass
-class AppSettings:
-    default: Connection = field(default_factory=Connection)
-    projects: list[Project] = field(default_factory=list)
-    selected: str = ""
-
-
-def _config_path():
-    if sys.platform == "darwin":
-        directory = Path.home() / "Library" / "Application Support" / "Git Bundle Sync"
-    elif sys.platform == "win32":
-        roaming = Path(os.environ.get("APPDATA") or Path.home() / "AppData" / "Roaming")
-        directory = roaming / "Git Bundle Sync"
-    else:
-        xdg = Path(os.environ.get("XDG_CONFIG_HOME", ""))
-        directory = (xdg if xdg.is_absolute() else Path.home() / ".config") / "git-bundle-sync"
-    return directory / "settings.json"
-
-
-def _location(connection):
-    """只归一化等价地址，保留存储源和目录的大小写边界。"""
-    fields = ("site", "storage", "folder", "username")
-    if type(connection) is not Connection or not all(
-        isinstance(getattr(connection, name), str) for name in fields
-    ):
-        raise SyncError("ZFile 连接设置格式无效。")
-    address = connection.site.strip()
-    try:
-        url = urlsplit(address)
-        port = url.port
-    except ValueError:
-        raise SyncError("请输入有效的 ZFile 站点地址。") from None
-    if (
-        url.scheme not in ("http", "https") or not url.hostname or url.username is not None
-        or "?" in address or "#" in address or "\\" in address
-        or any(char.isspace() for char in url.netloc)
-    ):
-        raise SyncError("请输入有效的 ZFile 站点地址。")
-    storage = connection.storage.strip()
-    folder = connection.folder.strip()
-    if not storage or not folder.startswith("/"):
-        raise SyncError("请填写 ZFile 存储源和以 / 开头的目录。")
-    if "//" in folder or "\\" in folder or any(part in (".", "..") for part in folder.split("/")):
-        raise SyncError("ZFile 目录不能包含重复斜杠、反斜杠、. 或 .. 路径段。")
-    default_port = 80 if url.scheme == "http" else 443
-    site = (url.scheme, url.hostname, port if port is not None else default_port, url.path.rstrip("/"))
-    return site, storage, folder.removesuffix("/") or "/"
-
-
-def _validate_settings(settings):
-    if type(settings) is not AppSettings or not isinstance(settings.projects, list):
-        raise SyncError("项目设置格式无效。")
-    default_location = _location(settings.default)
-    sync_keys = set()
-    paths = set()
-    project_paths = set()
-    for project in settings.projects:
-        if (
-            type(project) is not Project or not isinstance(project.path, str)
-            or not Path(project.path).is_absolute() or not isinstance(project.name, str)
-        ):
-            raise SyncError("项目需要本地文件夹的绝对路径和有效的同步名称。")
-        if project.kind not in PROJECT_KINDS:
-            raise SyncError("项目类型无效，请重新添加项目。")
-        project_paths.add(project.path)
-        normalized_path = os.path.normcase(os.path.normpath(project.path))
-        if normalized_path in paths:
-            raise SyncError("该本地仓库已经加入项目列表。")
-        paths.add(normalized_path)
-
-        validate_project(project.name)
-        location = default_location if project.connection is None else _location(project.connection)
-        # 上传文件名使用项目名。同一目录兼容大小写不敏感的存储源。
-        sync_key = (location, project.name.casefold())
-        if sync_key in sync_keys:
-            raise SyncError(f"同一个 ZFile 目录不能使用重复的同步项目名「{project.name}」。")
-        sync_keys.add(sync_key)
-    if not isinstance(settings.selected, str) or (
-        settings.selected and settings.selected not in project_paths
-    ):
-        raise SyncError("当前选中的项目已不在项目列表中。")
-
-
-def _json_object(pairs):
-    values = {}
-    for key, value in pairs:
-        if key in values:
-            raise ValueError("duplicate setting")
-        values[key] = value
-    return values
-
-
-def _connection_from_json(value):
-    if not isinstance(value, dict) or set(value) != {"site", "storage", "folder", "username"}:
-        raise ValueError("invalid connection")
-    return Connection(**value)
-
-
-@contextmanager
-def _settings_lock(path):
-    """锁定固定的同目录文件，替换设置时不会更换锁所对应的文件。"""
-    lock_path = path.with_name(f".{path.name}.lock")
-    with lock_path.open("a+b") as lock:
-        try:
-            if sys.platform == "win32":
-                import msvcrt
-                lock.seek(0)
-                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            raise SyncError("另一个窗口正在保存本机设置，请稍后重试。") from None
-        try:
-            yield
-        finally:
-            if sys.platform == "win32":
-                lock.seek(0)
-                msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
-
-
-class SettingsStore:
-    def __init__(self, path=None):
-        self.path = Path(path) if path is not None else _config_path()
-        # 记录最近读取的文件内容，避免覆盖另一个窗口已保存的设置。
-        self._last_read = None
-
-    def _read(self):
-        try:
-            if self.path.is_symlink():
-                raise SyncError("设置文件是一个链接，原设置已保留。")
-            data = self.path.read_bytes()
-        except FileNotFoundError:
-            return None, AppSettings()
-        except OSError:
-            raise SyncError("无法读取本机设置文件，原设置已保留。") from None
-        try:
-            raw = json.loads(data, object_pairs_hook=_json_object)
-            if not isinstance(raw, dict) or set(raw) != {"version", "default", "projects", "selected"}:
-                raise ValueError("unexpected settings")
-            # 版本 1 的项目没有类型字段，读取时按 Git 仓库迁移；保存统一写版本 2。
-            if type(raw["version"]) is not int or raw["version"] not in (1, 2) or not isinstance(
-                raw["projects"], list
-            ):
-                raise ValueError("unsupported settings")
-            expected_keys = {"path", "name", "connection"} if raw["version"] == 1 else {
-                "path", "name", "connection", "kind",
-            }
-            projects = []
-            for entry in raw["projects"]:
-                if not isinstance(entry, dict) or set(entry) != expected_keys:
-                    raise ValueError("invalid project entry")
-                connection = None if entry["connection"] is None else _connection_from_json(entry["connection"])
-                kind = KIND_GIT if raw["version"] == 1 else entry["kind"]
-                projects.append(Project(entry["path"], entry["name"], connection, kind))
-            settings = AppSettings(_connection_from_json(raw["default"]), projects, raw["selected"])
-            _validate_settings(settings)
-        except (TypeError, ValueError, SyncError):
-            raise SyncError("本机设置文件内容无效，原设置已保留。请检查设置文件后重试。") from None
-        return data, settings
-
-    def load(self):
-        self._last_read, settings = self._read()
-        return settings
-
-    def save(self, settings):
-        """先完整写入临时文件，再替换原文件，防止写入中断丢失设置。"""
-        _validate_settings(settings)
-        data = (json.dumps({"version": 2, **asdict(settings)}, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-        try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            with _settings_lock(self.path):
-                current, _ = self._read()
-                if current != self._last_read:
-                    raise SyncError("本机设置已被其他窗口修改，请重新打开工具后保存。")
-                temporary = None
-                try:
-                    with NamedTemporaryFile(dir=self.path.parent, prefix=".settings-", delete=False) as file:
-                        temporary = Path(file.name)
-                        file.write(data)
-                        file.flush()
-                        os.fsync(file.fileno())
-                    os.replace(temporary, self.path)
-                    self._last_read = data
-                finally:
-                    if temporary is not None:
-                        temporary.unlink(missing_ok=True)
-        except OSError:
-            raise SyncError("无法保存本机设置。请检查配置目录的写入权限。") from None
+from zfile_sync.core.connections import connection_location
+from zfile_sync.core.errors import SyncError
 
 
 def _credential_key(kind, *scope):
@@ -250,7 +33,7 @@ class CredentialStore:
         backend = self._get_backend()
         if backend is None:
             return "", ""
-        site, storage, folder = _location(connection)
+        site, storage, folder = connection_location(connection)
         username = connection.username.strip()
         login = backend.read(_credential_key("login", site, username)) if username else ""
         # 不同 ZFile 账号可能看到不同的存储源根目录。
@@ -267,7 +50,7 @@ class CredentialStore:
             if login_password or folder_password:
                 raise SyncError("当前系统无法保存密码。下次打开工具时请手动填写。")
             return
-        site, storage, folder = _location(connection)
+        site, storage, folder = connection_location(connection)
         username = connection.username.strip()
         if login_password and not username:
             raise SyncError("保存 ZFile 登录密码前，请先填写账号。")
@@ -282,7 +65,7 @@ class CredentialStore:
 
     def read_token(self, connection):
         """按站点与账号读取本机会话，供不同项目及后续同步进程复用。"""
-        site, _, _ = _location(connection)
+        site, _, _ = connection_location(connection)
         username = connection.username.strip()
         if not username:
             return ""
@@ -293,7 +76,7 @@ class CredentialStore:
         """令牌仅保存至系统凭据库；空字符串用于清除已失效的会话。"""
         if not isinstance(token, str):
             raise SyncError("ZFile 登录令牌格式无效。")
-        site, _, _ = _location(connection)
+        site, _, _ = connection_location(connection)
         username = connection.username.strip()
         if not username:
             if token:

@@ -1,0 +1,23 @@
+"""工程根目录、随文件夹分发的资源位置与本机配置路径。"""
+
+import os
+import sys
+from pathlib import Path
+
+
+# 本文件位于 <工程根>/zfile_sync/core/paths.py，向上两级即工程根。
+# 工具文件夹可以整体移动或复制，资源与子进程启动都按实际位置重新解析。
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+ASSETS_DIR = PROJECT_ROOT / "assets"
+
+
+def config_path():
+    if sys.platform == "darwin":
+        directory = Path.home() / "Library" / "Application Support" / "Git Bundle Sync"
+    elif sys.platform == "win32":
+        roaming = Path(os.environ.get("APPDATA") or Path.home() / "AppData" / "Roaming")
+        directory = roaming / "Git Bundle Sync"
+    else:
+        xdg = Path(os.environ.get("XDG_CONFIG_HOME", ""))
+        directory = (xdg if xdg.is_absolute() else Path.home() / ".config") / "git-bundle-sync"
+    return directory / "settings.json"

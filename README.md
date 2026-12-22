@@ -60,7 +60,10 @@ ZFile 代码同步/
 ├── Build Packages.command       Mac 开发检查入口（保留旧名）
 ├── Build Packages.cmd           Windows 开发检查入口（保留旧名）
 ├── build_packages.py            校验共用文件夹，不生成副本
-├── *.py                         共用运行源码
+├── sync_app.py                  桌面窗口启动入口（薄壳）
+├── upload.py、import.py         命令行上传／导入入口（薄壳）
+├── zfile_sync/                  分层实现：core／infra／transfer／services／ui
+├── pyproject.toml               工程元数据（Python 3.9+，无第三方依赖）
 └── docs/
     ├── 使用说明.md
     └── 开发说明.md

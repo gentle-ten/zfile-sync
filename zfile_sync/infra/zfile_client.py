@@ -1,10 +1,7 @@
 """通过 ZFile 的用户接口传输同一目录中的 bundle。"""
 
 import json
-import os
 import shutil
-import sys
-from getpass import getpass
 from http.client import HTTPException
 from itertools import chain
 from time import monotonic, sleep
@@ -13,7 +10,7 @@ from urllib.parse import urljoin, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 from uuid import uuid4
 
-from bundle_git import SyncError
+from zfile_sync.core.errors import SyncError
 
 
 CONNECTION_TIMEOUT = 10
@@ -61,29 +58,6 @@ class ZFile:
         self.progress = progress
         # 桌面层负责读取本机密码及保存新令牌；网络层不接触系统凭据库。
         self.refresh_login = refresh_login
-
-    @classmethod
-    def from_environment(cls):
-        """命令行入口保留原有环境变量和终端密码提示。"""
-        client = cls(
-            os.environ.get("ZFILE_URL", ""),
-            os.environ.get("ZFILE_STORAGE_KEY", ""),
-            os.environ.get("ZFILE_FOLDER", ""),
-            token=os.environ.get("ZFILE_TOKEN", ""),
-            folder_password=os.environ.get("ZFILE_FOLDER_PASSWORD", ""),
-        )
-        if client.token:
-            return client
-        username = os.environ.get("ZFILE_USER")
-        if not username:
-            raise SyncError("请配置 ZFILE_USER，或在本机提供有效的 ZFILE_TOKEN。")
-        password = os.environ.get("ZFILE_PASSWORD")
-        if password is None:
-            if not sys.stdin.isatty():
-                raise SyncError("非交互运行请从本机提供 ZFILE_PASSWORD 或 ZFILE_TOKEN。")
-            password = getpass("ZFile 密码：")
-        client.login(username, password)
-        return client
 
     def login(self, username, password):
         """在当前操作中用本机输入的账号密码换取会话令牌。"""
