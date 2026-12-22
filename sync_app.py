@@ -20,7 +20,7 @@ from desktop_sync import default_project_name, find_repository, inspect_folder, 
 from desktop_worker import SyncWorker
 from sync_bundle import KIND_FOLDER, KIND_GIT
 from desktop_widgets import (
-    ButtonIcon, CheckItem, PasswordEntry, PopupPanel, ProjectList, RoundedPanel, ScrollThumb,
+    ButtonIcon, CheckItem, IconCanvas, PasswordEntry, PopupPanel, ProjectList, RoundedPanel, ScrollThumb,
     ToggleSwitch, adopt_macos_window_chrome, attach_tooltip, brand_logo, button_style,
     ellipsize, empty_state_icon, entry_style, vector_icon,
 )
@@ -511,7 +511,7 @@ class SyncApp:
         self.status_pill.pack(side="left")
         self.pill_row = tk.Frame(self.status_pill.content, background=READY_FILL)
         self.pill_row.pack()
-        self.status_dot = tk.Canvas(self.pill_row, width=8, height=8, background=READY_FILL,
+        self.status_dot = IconCanvas(self.pill_row, width=8, height=8, background=READY_FILL,
                                     highlightthickness=0, takefocus=False)
         self.status_dot.pack(side="left", padx=(0, 6))
         self.status_label = tk.Label(self.pill_row, textvariable=self.heading_status_text, background=READY_FILL,
@@ -571,7 +571,7 @@ class SyncApp:
         for widget in (self.repo_box, self.repo_box.content, self.repo_prefix_label, self.repo_leaf_label):
             attach_tooltip(widget, self.repo_path.get, typeface=self.label_font)
 
-        link = tk.Canvas(top, width=72, height=58, background=PANEL, highlightthickness=0, takefocus=False)
+        link = IconCanvas(top, width=72, height=58, background=PANEL, highlightthickness=0, takefocus=False)
         link.grid(row=0, column=1, sticky="sew")
         self.link_canvas = link
         link.bind("<Configure>", lambda event: self.draw_link(link))
@@ -1399,6 +1399,7 @@ class SyncApp:
             return
         if parent is not None:
             parent.destroy()
+            self.root.focus_force()
         # 已移除项目的会话日志不再保留，避免残留在内存中。
         self.project_logs.pop(project.path, None)
         self.set_status(f"已从列表移除「{folder}」，本地文件夹未改动。", completed=True)
@@ -1842,6 +1843,7 @@ class SyncApp:
         if not self.ready or self.busy or not self.leave_name_editor():
             return
         self.close_branch_menu()
+        previous_focus = self.root.focus_get()
         connection = (project.connection if project else None) or self.settings.default
         saved_login, saved_folder = "", ""
         credential_error = ""
@@ -1851,11 +1853,22 @@ class SyncApp:
             credential_error = f"无法读取已保存的密码，请检查系统凭据库或重新输入。{error}"
         dialog_width = 586
         dialog = tk.Toplevel(self.root, background=DIALOG_BG)
+
+        def close_dialog():
+            """取消、Esc 和保存后都把键盘交还主窗口，避免关闭弹窗后无焦点。"""
+            dialog.destroy()
+            self.root.focus_force()
+            if previous_focus is not None and previous_focus.winfo_exists():
+                previous_focus.focus_set()
+            else:
+                (self.project_button if project else self.default_button).focus_set()
+
+        dialog.protocol("WM_DELETE_WINDOW", close_dialog)
         dialog.title("项目设置" if project else "默认 ZFile 设置")
         dialog.transient(self.root)
         dialog.resizable(False, False)
         dialog.columnconfigure(0, weight=1)
-        offset = adopt_macos_window_chrome(dialog, hide_title=True)
+        offset = adopt_macos_window_chrome(dialog, hide_title=True, hide_buttons=True)
         if offset:
             tk.Label(dialog, text=dialog.title(), background=DIALOG_BG, foreground=INK,
                      font=self.field_label_font).place(relx=0.5, y=offset // 2 + 5, anchor="center")
@@ -2120,7 +2133,7 @@ class SyncApp:
                         error_text.set(f"请重试保存密码。{error}")
                         resize_dialog()
                         return
-            dialog.destroy()
+            close_dialog()
 
         # 独立底栏：左侧为移除入口或钥匙串提示，右侧放比例协调的取消／保存按钮。
         tk.Frame(panel, background=BORDER, height=1).grid(row=1, column=0, sticky="ew")
@@ -2142,11 +2155,11 @@ class SyncApp:
                      font=self.brand_sub_font).pack(side="left", padx=(6, 0))
         actions = tk.Frame(footer_inner, background=FOOTER_BG)
         actions.grid(row=0, column=1, sticky="e")
-        ttk.Button(actions, text="取消", style="TButton", command=dialog.destroy).pack(
+        ttk.Button(actions, text="取消", style="TButton", command=close_dialog).pack(
             side="left", padx=(0, 8),
         )
         ttk.Button(actions, text="保存设置", style="Save.TButton", command=accept).pack(side="left")
-        dialog.bind("<Escape>", lambda event: dialog.destroy())
+        dialog.bind("<Escape>", lambda event: close_dialog())
         dialog.bind("<FocusIn>", reveal_field, add="+")
         dialog.bind("<MouseWheel>", lambda event: viewport.yview_scroll(-3 if event.delta > 0 else 3, "units"))
         update_connection_fields()
