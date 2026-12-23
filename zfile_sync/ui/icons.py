@@ -307,12 +307,18 @@ class ButtonIcon:
         self.canvas.bind("<Button-1>", lambda event: button.invoke())
         button.bind("<Configure>", lambda event: self.layout(), add="+")
         button.bind("<Enter>", lambda event: self.paint_background(True), add="+")
-        button.bind("<Leave>", lambda event: self.paint_background(False), add="+")
+        button.bind("<Leave>", lambda event: self.paint_background(False, force=True), add="+")
         _paint_icon(self.canvas, size, kind, color, direction, halo)
         self.layout()
 
-    def paint_background(self, hover):
-        """图标底色跟随按钮当前状态；渐变按钮按图标所在位置取色，不留色块。"""
+    def paint_background(self, hover, *, force=False):
+        """图标底色跟随按钮当前状态；渐变按钮按图标所在位置取色，不留色块。
+
+        在行上切换选中态或刷新列表时鼠标可能仍停在按钮内，不会再收到 Enter 事件，
+        因此非强制离开时以按钮实际的 active 状态为准，避免图标与行底色错开。
+        """
+        if not hover and not force:
+            hover = self._button_active()
         color = self.hover_bg if hover else self.bg
         self.canvas.delete("background")
         if isinstance(color, tuple):
@@ -324,6 +330,12 @@ class ButtonIcon:
             self.canvas.tag_lower("background")
         else:
             self.canvas.configure(background=color)
+
+    def _button_active(self):
+        try:
+            return bool(self.button.instate(["active"]))
+        except (AttributeError, tk.TclError):
+            return False
 
     def layout(self):
         width, height = self.button.winfo_width(), self.button.winfo_height()
@@ -347,6 +359,7 @@ class ButtonIcon:
         self.color = color
         _paint_icon(self.canvas, self.size, self.kind, color, self.direction, self.halo)
         self.paint_background(False)
+        self.canvas.refresh_native()
 
     def set_background(self, bg, hover_bg=None):
         """禁用或恢复按钮时同步图标底色，避免灰底上残留彩色方块；底色未变化时不重绘。"""
@@ -356,11 +369,13 @@ class ButtonIcon:
         self.bg = bg
         self.hover_bg = hover_bg
         self.paint_background(False)
+        self.canvas.refresh_native()
 
     def set_icon(self, kind):
         self.kind = kind
         _paint_icon(self.canvas, self.size, kind, self.color, self.direction, self.halo)
         self.paint_background(False)
+        self.canvas.refresh_native()
 
     def update_style(self, *, kind=None, size=None, color=None, font=None, bg=None, hover_bg=None,
                      padx=None, gap=None, anchor=None, halo=None):
@@ -394,3 +409,5 @@ class ButtonIcon:
             self.canvas.configure(width=self.size, height=self.size)
         _paint_icon(self.canvas, self.size, self.kind, self.color, self.direction, self.halo)
         self.layout()
+        # 选中态切换时立即重绘图标路径，避免图标颜色滞后于行状态。
+        self.canvas.refresh_native()

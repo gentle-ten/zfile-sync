@@ -60,6 +60,15 @@ class IconCanvas(tk.Canvas):
         super().tag_lower(*args)
         self._queue_paint()
 
+    def refresh_native(self):
+        """立即重绘原生图层并取消耗时更晚的待处理回调，用于需要同帧更新的状态切换。"""
+        if not self._native_enabled or not self.winfo_ismapped():
+            return
+        if self._paint_after is not None:
+            self.after_cancel(self._paint_after)
+            self._paint_after = None
+        self._paint_native()
+
     def _release_layer(self, event=None):
         if self._paint_after is not None:
             self.after_cancel(self._paint_after)
@@ -120,7 +129,9 @@ class IconCanvas(tk.Canvas):
             try:
                 _objc_send(transaction, "setDisableActions:", True, restype=None, argtypes=(ctypes.c_bool,))
                 _objc_send(self._native_layer, "setFrame:", frame, restype=None, argtypes=(_NSRect,))
-                self._set_color(self._native_layer, "setBackgroundColor:", self.cget("background"))
+                # 图层只叠加矢量图标，不自己铺底色：底色由 Tk 控件与所在行同一帧绘制，
+                # 否则图标底色会先于行背景变化，切换项目时残留白色方块。
+                self._set_color(self._native_layer, "setBackgroundColor:", "")
                 _objc_send(self._native_layer, "setSublayers:", None, restype=None, argtypes=(ctypes.c_void_p,))
                 occlusion = getattr(self, "native_occlusion", None)
                 if occlusion is not None:
