@@ -750,13 +750,18 @@ class SyncApp:
             font=self.body_font, background=PANEL, foreground=INK, takefocus=True, spacing1=4, spacing3=6,
         )
         self.log.grid(row=0, column=0, sticky="nsew")
+        # 写入新日志后跟随到底部；结果横幅出现或窗口缩放改变日志高度时也要保持贴底。
+        self._log_follow_end = True
+        self.log.bind("<Configure>", self._on_log_resize, add="+")
+        for sequence in ("<MouseWheel>", "<Button-4>", "<Button-5>", "<KeyPress>"):
+            self.log.bind(sequence, self._pause_log_follow, add="+")
         self.log.tag_configure("time", foreground=MUTED, font=self.mono_font)
         self.log.tag_configure("ok", foreground=SUCCESS)
         self.log.tag_configure("error", foreground=ERROR)
         self.log.tag_configure("hint", foreground=MUTED)
         self.log.tag_configure("chip", background=TINT, foreground=ACCENT)
         scroll = ScrollThumb(log_body, background=PANEL, thumb="#cbc7d4", active="#a9a4b6",
-                             command=self.log.yview, width=7)
+                             command=self._scroll_log, width=7)
         scroll.grid(row=0, column=1, sticky="ns", padx=(5, 0))
         self.log.configure(yscrollcommand=scroll.set)
         # 空日志时显示居中的柔和徽章与说明，写入第一条记录后自动收起。
@@ -1333,6 +1338,7 @@ class SyncApp:
         if not reset and render == getattr(self, "_log_render", None):
             return
         self._log_render = render
+        self._log_follow_end = True
         self.log.configure(state="normal")
         self.log.delete("1.0", "end")
         if entries:
@@ -1357,6 +1363,22 @@ class SyncApp:
     def reveal_log_end(self):
         if self.log.winfo_exists():
             self.log.see("end")
+            # 末尾带换行时 see 可能停在空行，直接移到视图底部保证最后一条记录完整可见。
+            self.log.yview_moveto(1.0)
+
+    def _on_log_resize(self, event=None):
+        """日志区域高度变化（如结果横幅出现）后，若仍跟随最新记录则重新贴底。"""
+        if self._log_follow_end and self.log.winfo_exists():
+            self.reveal_log_end()
+            self.root.after_idle(self.reveal_log_end)
+
+    def _pause_log_follow(self, event=None):
+        """用户手动滚动或按键后暂停自动贴底，直到写入下一条日志。"""
+        self._log_follow_end = False
+
+    def _scroll_log(self, *args):
+        self._log_follow_end = False
+        self.log.yview(*args)
 
     def clear_log(self):
         if not self.busy:
@@ -1786,7 +1808,11 @@ class SyncApp:
                 self.pull_icon.layout()
                 if self.closing:
                     self.close()
-                elif event == EVENT_DONE:
+                    return
+                # 结果横幅和按钮恢复会改变日志区高度，完成布局后再定位到日志末尾。
+                self.root.update_idletasks()
+                self.reveal_log_end()
+                if event == EVENT_DONE:
                     # 回收任务并恢复按钮后显示非阻塞提醒；停止和退出不提示成功。
                     self.show_success_notice(label, completed_project, completed_branch, elapsed)
                 return
