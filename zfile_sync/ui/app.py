@@ -713,15 +713,13 @@ class SyncApp:
         self.banner_caption.grid(row=1, column=0, sticky="ew", pady=(4, 0))
         attach_tooltip(self.banner_caption, lambda: self.banner_message, typeface=self.label_font)
 
-        log_card = RoundedPanel(layout, background=BACKGROUND, fill=PANEL, border=BORDER, padding=(2, 12), radius=14)
+        log_card = RoundedPanel(layout, background=BACKGROUND, fill=PANEL, border=BORDER, padding=(2, 10), radius=14)
         log_card.grid(row=7, column=0, sticky="nsew", pady=(18, 0))
         log_panel = log_card.content
         log_panel.columnconfigure(0, weight=1)
         log_panel.rowconfigure(2, weight=1)
-        log_head = tk.Frame(log_panel, background=PANEL, height=32)
-        log_head.grid(row=0, column=0, sticky="ew", padx=20, pady=(0, 11))
-        log_head.grid_propagate(False)
-        log_head.rowconfigure(0, weight=1)
+        log_head = tk.Frame(log_panel, background=PANEL)
+        log_head.grid(row=0, column=0, sticky="ew", padx=20, pady=(0, 8))
         log_head.columnconfigure(1, weight=1)
         vector_icon(log_head, 15, background=PANEL, kind="terminal", color="#6b6e7f").grid(row=0, column=0, sticky="w")
         ttk.Label(log_head, text="同步日志", style="Section.TLabel", font=self.log_font).grid(
@@ -737,7 +735,7 @@ class SyncApp:
         tk.Frame(log_panel, background="#f0f0f5", height=1).grid(row=1, column=0, sticky="ew")
 
         log_body = tk.Frame(log_panel, background=PANEL)
-        log_body.grid(row=2, column=0, sticky="nsew", padx=18, pady=(12, 2))
+        log_body.grid(row=2, column=0, sticky="nsew", padx=18, pady=(10, 2))
         log_body.columnconfigure(0, weight=1)
         log_body.rowconfigure(0, weight=1)
         self.log = tk.Text(
