@@ -46,7 +46,7 @@ class _BrandCanvas(IconCanvas):
 
 
 def brand_logo(parent, size, *, background, start="#887afb", end="#4943bb"):
-    """共用图形路径；Mac 原生绘制，其他平台使用 Tk 图形。"""
+    """共用图形路径，使用原生图层或抗锯齿位图绘制。"""
     canvas = _BrandCanvas(parent, size, background, start, end)
     tile = _gradient_tile(canvas, size, round(size * 0.24), start, end, background)
     canvas.create_image(0, 0, anchor="nw", image=tile)
@@ -64,6 +64,13 @@ def brand_logo(parent, size, *, background, start="#887afb", end="#4943bb"):
 
 _STROKE = 2.0
 
+# 两个操作共用一条云形轮廓。云底中央留空，避免箭头与外缘交叠。
+_TRANSFER_CLOUD = [
+    (6.2, 18.1), (4.4, 17.2), (3.2, 15.7), (2.8, 13.8), (3.2, 11.9),
+    (4.4, 10.4), (6.1, 9.5), (6.9, 7.5), (8.4, 5.9), (10.3, 5.0),
+    (12.5, 4.8), (14.6, 5.4), (16.4, 6.7), (17.6, 8.6), (18.1, 10.0),
+    (19.8, 10.6), (21.0, 11.9), (21.5, 13.6), (21.3, 15.3), (20.2, 16.9), (18.6, 17.9),
+]
 
 _ICONS = {
     "folder": [
@@ -155,15 +162,11 @@ _ICONS = {
         ("line", 6.5, 19, 17, 19),
     ],
     "cloud-up": [
-        ("arc", 17.5, 13.5, 4.2, 55, -80),
-        ("arc", 10.2, 10.2, 6.5, -18, -205),
-        ("arc", 7.2, 14.6, 3.8, 195, 112),
+        ("poly", _TRANSFER_CLOUD, False),
         ("line", 12, 12.8, 12, 21), ("poly", [(8.4, 16.4), (12, 12.8), (15.6, 16.4)], False),
     ],
     "cloud-down": [
-        ("arc", 17.5, 13.5, 4.2, 55, -80),
-        ("arc", 10.2, 10.2, 6.5, -18, -205),
-        ("arc", 7.2, 14.6, 3.8, 195, 112),
+        ("poly", _TRANSFER_CLOUD, False),
         ("line", 12, 12.8, 12, 21), ("poly", [(8.4, 17.4), (12, 21), (15.6, 17.4)], False),
     ],
     "lock": [

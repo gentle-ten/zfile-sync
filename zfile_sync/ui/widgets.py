@@ -8,7 +8,102 @@ from tkinter import font as tkfont, ttk
 from zfile_sync.ui.canvas import IconCanvas
 from zfile_sync.ui.graphics import _rounded_image, blend_color, rounded_points
 from zfile_sync.ui.icons import ButtonIcon, _paint_icon, vector_icon
-from zfile_sync.ui.native import _objc, _objc_send, _window_with_title
+from zfile_sync.ui.native import _NSPoint, _NSRect, _graphics, _objc, _objc_send, _window_with_title
+
+
+# 与动作按钮的 ttk 圆角半径一致。额外一像素覆盖曲线与直边连接处。
+ACTION_RADIUS = 10
+
+
+class ActionButton(ttk.Button):
+    """按钮保留 ttk 的输入行为，macOS 用原生图层覆盖左右圆角。"""
+
+    def __init__(self, master, **kwargs):
+        super().__init__(master, **kwargs)
+        self._corners = []
+        if sys.platform != "darwin":
+            return
+        for right in (False, True):
+            corner = _ActionCorner(master, self, right)
+            # Canvas 在 Tk 层位于按钮下方，只有它的绘制图层盖住两端。
+            self.tk.call("lower", str(corner), str(self))
+            self._corners.append(corner)
+        for event in ("<Enter>", "<Leave>", "<FocusIn>", "<FocusOut>",
+                      "<ButtonPress-1>", "<ButtonRelease-1>", "<KeyPress-space>", "<KeyRelease-space>",
+                      "<Configure>"):
+            self.bind(event, self._queue_corners, add="+")
+        self.bind("<Unmap>", self._hide_corners, add="+")
+        self.bind("<Map>", self._place_corners, add="+")
+        self.bind("<Destroy>", self._destroy_corners, add="+")
+
+    def _place_corners(self, event=None):
+        for right, corner in zip((False, True), self._corners):
+            corner.place(in_=self, relx=int(right), relheight=1, width=ACTION_RADIUS + 1,
+                         anchor="ne" if right else "nw")
+
+    def _hide_corners(self, event=None):
+        for corner in self._corners:
+            corner.place_forget()
+
+    def _destroy_corners(self, event):
+        for corner in self._corners:
+            if corner.winfo_exists():
+                corner.destroy()
+        self._corners.clear()
+
+    def _queue_corners(self, event=None):
+        for corner in self._corners:
+            corner._queue_paint()
+
+    def state(self, statespec=None):
+        result = super().state(statespec)
+        if statespec:
+            self._queue_corners()
+        return result
+
+
+class _ActionCorner(IconCanvas):
+    """用按钮全宽的圆角路径绘制一端，图层裁切后与中间的 ttk 底图衔接。"""
+
+    def __init__(self, master, button, right):
+        self.button, self.right = button, right
+        self.style = ttk.Style(master)
+        super().__init__(master, highlightthickness=0, takefocus=False, borderwidth=0)
+
+    def _paint_contents(self, dx, dy, width, height):
+        name, state = self.button.cget("style"), self.button.state()
+        fill = self.tk.splitlist(self.style.lookup(name, "cornerfill", state))
+        border = self.style.lookup(name, "cornerborder", state)
+        if not fill or not border:
+            return
+        self._set_color(self._native_layer, "setBackgroundColor:", self.style.lookup(name, "cornerback"))
+        layer = _objc_send(_objc().objc_getClass(b"CAGradientLayer"), "layer")
+        full_width = self.button.winfo_width()
+        offset = width - full_width if self.right else 0
+        _objc_send(layer, "setFrame:", _NSRect(dx + offset, dy, full_width, height),
+                   restype=None, argtypes=(_NSRect,))
+        _objc_send(layer, "setCornerRadius:", float(ACTION_RADIUS), restype=None, argtypes=(ctypes.c_double,))
+        _objc_send(layer, "setBorderWidth:", 1.0, restype=None, argtypes=(ctypes.c_double,))
+        _objc_send(layer, "setMasksToBounds:", True, restype=None, argtypes=(ctypes.c_bool,))
+        _objc_send(layer, "setContentsScale:", self._backing_scale, restype=None, argtypes=(ctypes.c_double,))
+        self._set_color(layer, "setBorderColor:", border)
+        if len(fill) == 1:
+            self._set_color(layer, "setBackgroundColor:", fill[0])
+        else:
+            graphics = _graphics()
+            colors = [graphics.CGColorCreateSRGB(*(value / 65535 for value in self.winfo_rgb(color)), 1.0)
+                      for color in fill]
+            try:
+                values = (ctypes.c_void_p * len(colors))(*colors)
+                array = _objc_send(_objc().objc_getClass(b"NSArray"), "arrayWithObjects:count:", values,
+                                   len(values), argtypes=(ctypes.c_void_p, ctypes.c_ulong))
+                _objc_send(layer, "setColors:", array, restype=None, argtypes=(ctypes.c_void_p,))
+                _objc_send(layer, "setStartPoint:", _NSPoint(0, 1), restype=None, argtypes=(_NSPoint,))
+                _objc_send(layer, "setEndPoint:", _NSPoint(0, 0), restype=None, argtypes=(_NSPoint,))
+            finally:
+                for color in colors:
+                    graphics.CGColorRelease(color)
+        _objc_send(self._native_layer, "addSublayer:", layer, restype=None, argtypes=(ctypes.c_void_p,))
 
 
 class PasswordEntry(tk.Frame):
@@ -214,7 +309,8 @@ class PopupPanel(tk.Toplevel):
         if sys.platform == "darwin":
             self.attributes("-transparent", True)
         elif sys.platform == "win32":
-            backdrop = "#010203"
+            # Windows 以单色透明，圆角的半透明像素会先与底色混合。用接近面板的色键避免黑边。
+            backdrop = "#fefdfc"
             self.attributes("-transparentcolor", backdrop)
         self.configure(background=backdrop)
         self.panel = RoundedPanel(self, background=backdrop, fill=fill, border=border,
@@ -292,6 +388,16 @@ def button_style(style, master, name, *, fill, border, foreground, hover, canvas
     style.configure(name, **options)
     checking_fg = [("disabled", "alternate", foreground)] if checking else []
     style.map(name, foreground=[*checking_fg, ("disabled", disabled_foreground), ("!disabled", foreground)])
+    if name in ("Primary.TButton", "Pull.TButton"):
+        # 原生圆角与 ttk 底图按同一优先级选色，禁用和焦点状态不会露出接缝。
+        off_fill, off_border = colors[1]
+        normal = " ".join(gradient) if gradient else fill
+        over = " ".join(active) if active else hover
+        style.configure(name, cornerfill=normal, cornerborder=border, cornerback=canvas_background)
+        style.map(name, cornerfill=[("disabled", "alternate", normal), ("disabled", off_fill),
+                                    ("pressed", over), ("focus", normal), ("active", over)],
+                  cornerborder=[("disabled", "alternate", border), ("disabled", off_border),
+                                ("pressed", border), ("focus", focus_border)])
     # PhotoImage 没有 Python 引用时会被 Tk 回收，调用方必须保存到窗口生命周期结束。
     return images
 

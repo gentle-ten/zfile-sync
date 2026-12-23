@@ -42,6 +42,7 @@ PACKAGE_FILES = (
     "zfile_sync/ui/branch_menu.py",
     "zfile_sync/ui/canvas.py",
     "zfile_sync/ui/graphics.py",
+    "zfile_sync/ui/raster.py",
     "zfile_sync/ui/icons.py",
     "zfile_sync/ui/native.py",
     "zfile_sync/ui/settings_dialog.py",

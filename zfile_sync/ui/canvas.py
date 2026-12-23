@@ -1,20 +1,25 @@
-"""自带原生图层绘制的 Canvas：Mac 上按屏幕倍率绘制清晰线条，其他平台保持 Tk 图形。"""
+"""使用原生图层或透明抗锯齿位图绘制的 Canvas。"""
 
+import base64
 import ctypes
 import math
 import sys
 import tkinter as tk
 
 from zfile_sync.ui.native import _NSRect, _graphics, _objc, _objc_send, _window_with_title
+from zfile_sync.ui.raster import ellipse, render_png, smooth_polygon, stroke
 
 
 class IconCanvas(tk.Canvas):
-    """保留 Canvas 的点击与焦点，Mac 用不接收鼠标事件的原生图层绘制清晰线条。"""
+    """保留 Canvas 的点击与焦点，图元由原生图层或抗锯齿位图显示。"""
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._native_layer = None
         self._paint_after = None
+        self._raster_item = None
+        self._raster_image = None
+        self._raster_data = None
         self._native_enabled = sys.platform == "darwin"
         self._owner = self.winfo_toplevel()
         self._ancestors = set()
@@ -43,15 +48,21 @@ class IconCanvas(tk.Canvas):
             self._owner._native_canvases.add(self)
 
     def _queue_paint(self, event=None):
-        if self._native_enabled and self._paint_after is None:
-            self._paint_after = self.after_idle(self._paint_native)
+        if self._paint_after is None:
+            self._paint_after = self.after_idle(self._paint)
 
-    def _create(self, *args, **kwargs):
-        item = super()._create(*args, **kwargs)
+    def _create(self, item_type, args, kwargs):
+        # 曲线在源图元上只保留坐标与样式，避免它的硬边从抗锯齿图层下露出。
+        if item_type != "image" and "background" not in kwargs.get("tags", ()):
+            kwargs["state"] = "hidden"
+        item = super()._create(item_type, args, kwargs)
         self._queue_paint()
         return item
 
     def delete(self, *args):
+        if args == ("all",):
+            # 保留上一张位图直到新帧就绪，拖动滚动条或悬停时不会清空一帧。
+            args = tuple(item for item in self.find_all() if item != self._raster_item)
         super().delete(*args)
         self._queue_paint()
 
@@ -68,13 +79,13 @@ class IconCanvas(tk.Canvas):
         self._queue_paint()
 
     def refresh_native(self):
-        """立即重绘原生图层并取消耗时更晚的待处理回调，用于需要同帧更新的状态切换。"""
+        """立即更新原生图层。位图与 Tk 控件一起在空闲时绘制，合并同一轮样式变化。"""
         if not self._native_enabled or not self.winfo_ismapped():
             return
         if self._paint_after is not None:
             self.after_cancel(self._paint_after)
             self._paint_after = None
-        self._paint_native()
+        self._paint()
 
     def _release_layer(self, event=None):
         if self._paint_after is not None:
@@ -100,13 +111,17 @@ class IconCanvas(tk.Canvas):
         if native:
             _graphics().CGColorRelease(native)
 
-    def _paint_native(self):
+    def _paint(self):
         self._paint_after = None
         if not self.winfo_ismapped():
+            return
+        if not self._native_enabled:
+            self._paint_raster()
             return
         try:
             native = _window_with_title(self._owner.title())
             if not native:
+                self._paint_raster()
                 return
             self._backing_scale = _objc_send(native, "backingScaleFactor", restype=ctypes.c_double)
             content = _objc_send(native, "contentView")
@@ -160,14 +175,83 @@ class IconCanvas(tk.Canvas):
                         _objc_send(self._native_layer, "setMask:", mask, restype=None, argtypes=(ctypes.c_void_p,))
                     finally:
                         graphics.CGPathRelease(mask_path)
-                for item in self.find_all():
-                    self._paint_item(item, x - left, bottom - y - height, width, height)
+                self._paint_contents(x - left, bottom - y - height, width, height)
+                if self._raster_item is not None:
+                    self.itemconfigure(self._raster_item, state="hidden")
             finally:
                 _objc_send(transaction, "commit", restype=None)
         except (AttributeError, OSError, tk.TclError, ValueError):
-            # 原生增强失败时继续显示 Canvas 原图，控件仍可操作。
+            # 原生增强失败时切换到同样有抗锯齿的透明位图。
             self._release_layer()
             self._native_enabled = False
+            self._paint_raster()
+
+    def _paint_contents(self, dx, dy, width, height):
+        for item in self.find_all():
+            if item == self._raster_item or "background" in self.gettags(item):
+                continue
+            self._paint_item(item, dx, dy, width, height)
+            if self.type(item) == "image":
+                self.itemconfigure(item, state="hidden")
+
+    def _paint_raster(self):
+        """把透明位图叠在 Tk 背景上，悬停和渐变底色继续由按钮负责。"""
+        inset = self.winfo_pixels(self.cget("highlightthickness")) + self.winfo_pixels(self.cget("borderwidth"))
+        width, height = self.winfo_width() - 2 * inset, self.winfo_height() - 2 * inset
+        if min(width, height) <= 0:
+            return
+        ox, oy = self.canvasx(inset), self.canvasy(inset)
+        shapes = []
+        for item in self.find_all():
+            if item == self._raster_item or "background" in self.gettags(item):
+                continue
+            if self.type(item) == "image":
+                self.itemconfigure(item, state="normal")
+            else:
+                shapes.extend(self._raster_shapes(item, ox, oy))
+        if not shapes:
+            if self._raster_item is not None:
+                self.itemconfigure(self._raster_item, state="hidden")
+            return
+        data = render_png(width, height, tuple(shapes))
+        if data != self._raster_data:
+            self._raster_image = tk.PhotoImage(master=self, data=base64.b64encode(data), format="png")
+            self._raster_data = data
+        if self._raster_item is None:
+            self._raster_item = super()._create("image", (ox, oy),
+                                                {"anchor": "nw", "image": self._raster_image})
+        else:
+            self.coords(self._raster_item, ox, oy)
+            self.itemconfigure(self._raster_item, image=self._raster_image, state="normal")
+        self.tag_raise(self._raster_item)
+
+    def _raster_shapes(self, item, ox, oy):
+        """把项目中用到的 Canvas 图元转换为填充轮廓。"""
+        kind = self.type(item)
+        coords = self.coords(item)
+        points = [(x - ox, y - oy) for x, y in zip(coords[::2], coords[1::2])]
+        if kind in ("oval", "rectangle", "arc"):
+            (x0, y0), (x1, y1) = points
+            if kind == "rectangle":
+                points = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+            elif kind == "arc":
+                start, extent = (float(self.itemcget(item, option)) for option in ("start", "extent"))
+                points = ellipse(x0, y0, x1, y1, start, extent)
+            else:
+                points = ellipse(x0, y0, x1, y1)[:-1]
+        elif kind == "polygon" and self.itemcget(item, "smooth") not in ("", "0", "false"):
+            points = smooth_polygon(points)
+        fill = self.itemcget(item, "fill")
+        outline = fill if kind == "line" else self.itemcget(item, "outline")
+        if fill and kind not in ("line", "arc"):
+            yield tuple(points), tuple(value // 257 for value in self.winfo_rgb(fill))
+        if outline:
+            rgb = tuple(value // 257 for value in self.winfo_rgb(outline))
+            width = float(self.itemcget(item, "width"))
+            dash = tuple(map(float, self.tk.splitlist(self.itemcget(item, "dash"))))
+            round_caps = kind != "line" or self.itemcget(item, "capstyle") == "round"
+            for path in stroke(points, width or 1, dash, caps=round_caps, closed=kind not in ("arc", "line")):
+                yield tuple(path), rgb
 
     def _paint_item(self, item, dx, dy, width, height):
         graphics = _graphics()

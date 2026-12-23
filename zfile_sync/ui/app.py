@@ -40,7 +40,8 @@ from zfile_sync.ui.theme import (
     SIDEBAR_HOVER, SIDEBAR_LINE, SIDEBAR_MUTED, SUCCESS, SUCCESS_BORDER, SUCCESS_FILL, TEXT, TINT,
 )
 from zfile_sync.ui.widgets import (
-    ProjectList, RoundedPanel, ScrollThumb, attach_tooltip, button_style, ellipsize, empty_state_icon,
+    ACTION_RADIUS, ActionButton, ProjectList, RoundedPanel, ScrollThumb, attach_tooltip, button_style, ellipsize,
+    empty_state_icon,
     entry_style,
 )
 
@@ -201,9 +202,9 @@ class SyncApp:
              ("#f1f2f6", "#e4e5ec"), "#a6a1b4", ACCENT),
             ("Tool.TButton", PANEL, BUTTON_BORDER, TEXT, "#f5f6f9", BACKGROUND, self.tool_font,
              ("#f1f2f6", "#e4e5ec"), "#a6a1b4", ACCENT),
-            ("Primary.TButton", GRADIENT[0], "#5747de", "#ffffff", GRADIENT_HOVER[0], BACKGROUND, self.action_font,
+            ("Primary.TButton", GRADIENT[0], "#4938cb", "#ffffff", GRADIENT_HOVER[0], BACKGROUND, self.action_font,
              ("#dcd9ea", "#dcd9ea"), "#9a95ab", ACCENT),
-            ("Pull.TButton", PANEL, BUTTON_BORDER, INK, "#f5f6f9", BACKGROUND, self.action_font,
+            ("Pull.TButton", PANEL, "#bfc1d0", INK, "#f5f6f9", BACKGROUND, self.action_font,
              ("#f1f2f6", "#e4e5ec"), "#9a95ab", ACCENT),
             ("Quiet.TButton", "#fafafc", "#ececf2", MUTED, "#f2f2f7", PANEL, self.fine_font,
              ("#fafafc", "#ececf2"), "#a4a7b5", ACCENT),
@@ -233,7 +234,8 @@ class SyncApp:
             is_gradient = name in ("Primary.TButton", "Save.TButton")
             radius_map = {"Add.TButton": 7, "Quiet.TButton": 7, "Ghost.TButton": 8, "Tool.TButton": 8,
                           "Branch.TButton": 8, "TButton": 9, "Save.TButton": 9, "Nav.TButton": 9,
-                          "Project.TButton": 10, "SelectedProject.TButton": 10}
+                          "Project.TButton": 10, "SelectedProject.TButton": 10,
+                          "Primary.TButton": ACTION_RADIUS, "Pull.TButton": ACTION_RADIUS}
             self.button_images.extend(button_style(
                 style, self.root, name, fill=fill, border=edge, foreground=text_color,
                 hover=hover, canvas_background=backdrop, font=typeface,
@@ -261,6 +263,7 @@ class SyncApp:
         style.configure("Stop.TButton", padding=(10, max(0, (32 - frame - tool_line) // 2)))
         style.configure("Quiet.TButton", padding=(3, max(0, (28 - frame - fine_line) // 2)))
         style.configure("Link.TButton", anchor="w", padding=(0, 0))
+        style.configure("NameAction.Link.TButton", anchor="center", padding=(4, 0))
         style.configure("Nav.TButton", anchor="w", padding=(4, max(0, (38 - frame - nav_line) // 2)))
         style.configure("Side.TButton", anchor="w", padding=(1, 0))
         style.configure("Add.TButton", padding=(0, max(0, (26 - frame - line) // 2)))
@@ -644,14 +647,17 @@ class SyncApp:
         self.name_edit.bind("<Leave>", lambda event: self._tint_icon(self.name_edit, "pencil", "#8f8aa2"))
         attach_tooltip(self.name_edit, lambda: "修改同步名称", typeface=self.label_font)
         self.name_actions = tk.Frame(self.name_area, background=PANEL_FOOTER)
-        self.name_save = ttk.Button(self.name_actions, text="✓", style="Link.TButton", command=self.save_sync_name)
+        self.name_save = ttk.Button(self.name_actions, text="保存", style="NameAction.Link.TButton",
+                                    command=self.save_sync_name)
         self.name_save.pack(side="left")
-        self.name_cancel = ttk.Button(self.name_actions, text="×", style="Link.TButton", command=self.finish_name_edit)
+        self.name_cancel = ttk.Button(self.name_actions, text="取消", style="NameAction.Link.TButton",
+                                      command=self.finish_name_edit)
         self.name_cancel.pack(side="left")
         attach_tooltip(self.name_save, lambda: "保存同步名称（回车）", typeface=self.label_font)
         attach_tooltip(self.name_cancel, lambda: "取消修改（Esc）", typeface=self.label_font)
         self.name_feedback = tk.Label(footer_inner, background=PANEL_FOOTER, foreground=MUTED, anchor="w",
                                       font=self.small_font, justify="left", wraplength=510)
+        self.sync_name.trace_add("write", self.clear_name_error)
 
         self.connection_info = right_meta = tk.Frame(footer_inner, background=PANEL_FOOTER)
         right_meta.grid(row=0, column=2, sticky="e")
@@ -673,22 +679,22 @@ class SyncApp:
         self.actions = ttk.Frame(layout)
         self.actions.grid(row=3, column=0, sticky="ew", pady=(18, 0))
         self.actions.columnconfigure((0, 1), weight=1, uniform="actions")
-        self.upload_button = ttk.Button(
+        self.upload_button = ActionButton(
             self.actions, text="上传本地提交", style="Primary.TButton", command=lambda: self.start("upload"),
         )
         self.upload_button.grid(row=0, column=0, sticky="ew", padx=(0, 7))
-        self.pull_button = ttk.Button(
+        self.pull_button = ActionButton(
             self.actions, text="拉取远端提交", style="Pull.TButton", command=lambda: self.start("pull"),
         )
         self.pull_button.grid(row=0, column=1, sticky="ew", padx=(7, 0))
-        # 按钮图标用矢量叠加，避免位图在 Retina 下被平滑放大而发糊。
+        # 上传和拉取使用同尺寸的连续轮廓，切换文案时保持图标位置。
         self.upload_icon = ButtonIcon(
-            self.upload_button, "cloud-up", size=18, color="#ffffff", font=self.action_font,
+            self.upload_button, "cloud-up", size=20, color="#ffffff", font=self.action_font,
             bg=GRADIENT[0], hover_bg=GRADIENT_HOVER[0], gap=7, offset_y=0,
             min_text_width=self.action_font.measure("上传本地提交"),
         )
         self.pull_icon = ButtonIcon(
-            self.pull_button, "cloud-down", size=18, color="#4b4860", font=self.action_font,
+            self.pull_button, "cloud-down", size=20, color="#38344f", font=self.action_font,
             bg=PANEL, hover_bg="#f5f6f9", gap=7, offset_y=0,
             min_text_width=self.action_font.measure("拉取远端文件夹"),
         )
@@ -836,12 +842,9 @@ class SyncApp:
             self.name_edit.pack_forget()
             self.name_entry.pack(fill="both", expand=True)
             self.name_actions.pack(side="left", padx=(4, 0))
-            self.connection_info.grid_remove()
-            self.name_feedback.configure(text="回车保存 · Esc 取消", foreground=MUTED)
-            self.name_feedback.grid(row=0, column=2, columnspan=1, sticky="e", pady=0)
             self.fit_sync_name()
-            self.name_entry.selection_range(0, "end")
             self.name_entry.icursor("end")
+            self.name_entry.xview("end")
         self.name_entry.focus_set()
         self.name_pill.set_colors(PILL_FILL, ACCENT)
         return "break"
@@ -852,6 +855,11 @@ class SyncApp:
         self.name_feedback.grid(row=1, column=0, columnspan=3, sticky="ew", pady=(4, 0))
         self.name_pill.set_colors(PILL_FILL, ERROR)
         self.name_entry.focus_set()
+
+    def clear_name_error(self, *_):
+        if self.editing_name and self.name_feedback.winfo_manager():
+            self.name_feedback.grid_remove()
+            self.name_pill.set_colors(PILL_FILL, ACCENT)
 
     def save_sync_name(self, event=None):
         """只替换当前项目名称，沿用设置存储的格式、重名和并发写入校验。"""
@@ -880,7 +888,6 @@ class SyncApp:
         self.name_entry.pack_forget()
         self.name_actions.pack_forget()
         self.name_feedback.grid_remove()
-        self.connection_info.grid()
         self.name_label.pack(fill="both", expand=True)
         self.name_edit.pack(side="left", padx=(10, 0))
         self.fit_sync_name()
@@ -895,7 +902,7 @@ class SyncApp:
         if self.sync_name.get() == self.active_project().name:
             self.finish_name_edit()
             return True
-        self.show_name_error("同步名称还未保存。请按回车或点 ✓ 保存，按 Esc 取消。")
+        self.show_name_error("请先保存或取消对同步名称的修改。")
         return False
 
     def draw_status_dot(self, color):
@@ -1016,7 +1023,7 @@ class SyncApp:
         """只截短静态标签，给铅笔或确认按钮留出位置，编辑框始终持有完整值。"""
         available = self.name_area.winfo_width()
         if self.editing_name:
-            width = available - self.name_actions.winfo_reqwidth() - 4
+            width = min(260, available - self.name_actions.winfo_reqwidth() - 4)
         else:
             # 常用短名称共用宽度，避免名称底板和铅笔跟着每次切换移动。
             width = min(available - 30, max(128, self.pill_font.measure(self.sync_name.get()) + 24))
@@ -1311,7 +1318,7 @@ class SyncApp:
             self.upload_icon.set_background("#dcd9ea")
             self.pull_icon.set_background("#f1f2f6")
         self.upload_icon.set_color("#ffffff" if target_ready or checking else "#9a95ab")
-        self.pull_icon.set_color("#4b4860" if target_ready or checking else "#9a95ab")
+        self.pull_icon.set_color("#38344f" if target_ready or checking else "#9a95ab")
 
     def write_log(self, text="", *, reset=False, failed=False):
         """按所选项目保存本次打开期间的真实日志，切换项目时不混入别的仓库。"""
