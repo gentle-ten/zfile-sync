@@ -23,7 +23,7 @@ from zfile_sync.infra.credentials import CredentialStore
 from zfile_sync.services.protocol import (
     EVENT_DONE, EVENT_ERROR, EVENT_PROGRESS, EVENT_STOPPED, EVENT_STOP_ERROR,
 )
-from zfile_sync.services.repository import find_repository, inspect_folder, inspect_repository
+from zfile_sync.services.repository import detect_project, inspect_repository, require_repository_root
 from zfile_sync.services.settings_store import SettingsStore
 from zfile_sync.services.worker_process import SyncWorker
 from zfile_sync.ui.branch_menu import BranchMenu
@@ -338,7 +338,7 @@ class SyncApp:
             self.add_button, "plus", size=14, color="#4f4a62", font=self.body_font,
             bg=PANEL, hover_bg="#f6f5fa", gap=0, padx=6,
         )
-        attach_tooltip(self.add_button, lambda: "添加项目（Git 仓库或普通文件夹）", typeface=self.label_font)
+        attach_tooltip(self.add_button, lambda: "添加项目，自动识别文件夹类型", typeface=self.label_font)
 
         self.search_entry = ttk.Entry(middle, textvariable=self.project_query, width=1, style="Search.TEntry")
         self.search_entry.grid(row=1, column=0, sticky="ew", pady=(11, 0))
@@ -1105,8 +1105,7 @@ class SyncApp:
         self.ready = True
         if not self.active_project() and self.settings.projects:
             self.settings = replace(self.settings, selected=self.settings.projects[0].path)
-        self.render_project_list()
-        self.refresh_project()
+        self.refresh_project(refresh_all=True)
         (self.project_list if self.settings.projects else self.add_button).focus_set()
 
     def active_project(self):
@@ -1132,35 +1131,57 @@ class SyncApp:
             self.list_empty.place_forget()
         else:
             self.list_empty.configure(
-                text="没有匹配的项目。" if self.settings.projects else "点击右上角「＋」选择 Git 仓库或普通文件夹。",
+                text="没有匹配的项目。" if self.settings.projects else "点击右上角「＋」选择项目目录。",
             )
             self.list_empty.place(x=8, y=10)
 
-    def refresh_project(self, *, update_status=True):
+    def _refresh_project_types(self, refresh_all):
+        """打开时核对整个列表，切换或刷新时只检查当前目录。失效路径保留原类型。"""
+        projects = list(self.settings.projects)
+        failure = ""
+        for index, item in enumerate(projects):
+            selected = item.path == self.settings.selected
+            if not refresh_all and not selected:
+                continue
+            try:
+                _, kind = detect_project(item.path, saved=True)
+            except (SyncError, OSError, ValueError) as error:
+                if selected:
+                    failure = str(error)
+                continue
+            if item.kind != kind:
+                projects[index] = replace(item, kind=kind)
+
+        changed = projects != self.settings.projects
+        if changed:
+            candidate = replace(self.settings, projects=projects)
+            try:
+                self.settings_store.save(candidate)
+            except (SyncError, OSError, ValueError) as error:
+                # 类型由目录决定。即使配置被另一窗口更新，也不能退回旧的传输格式。
+                self.write_log(f"已识别项目类型，但未能保存。{error}", failed=True)
+            self.settings = candidate
+        if refresh_all or changed:
+            self.render_project_list()
+        return failure
+
+    def refresh_project(self, *, update_status=True, refresh_all=False):
         if not self.leave_name_editor():
             return
-        project = self.active_project()
         self.branch_menu.close()
+        failure = self._refresh_project_types(refresh_all)
+        project = self.active_project()
 
         # 先完成需要读取目录和 Git 状态的判断，再一次性写入界面。
         kind = project.kind if project else KIND_GIT
         connection = (project.connection or self.settings.default) if project else None
-        branch, ready, failure = "", False, ""
-        if project is not None:
-            if kind == KIND_FOLDER:
-                try:
-                    inspect_folder(project.path)
-                    ready = True
-                except (SyncError, OSError, ValueError) as error:
-                    failure = str(error)
-            else:
-                try:
-                    repo, branch = inspect_repository(project.path)
-                    if repo != Path(project.path):
-                        raise SyncError("原 Git 仓库已不存在。请核对项目目录，再添加正确的仓库。")
-                    ready = True
-                except (SyncError, OSError, ValueError) as error:
-                    failure = str(error)
+        branch = ""
+        if project is not None and not failure and kind == KIND_GIT:
+            try:
+                _, branch = inspect_repository(project.path)
+            except (SyncError, OSError, ValueError) as error:
+                failure = str(error)
+        ready = project is not None and not failure
 
         # 批量写入期间挂起 Configure 重排，结束后同步校准到固定点，避免逐帧跳动。
         self._layout_suspended = True
@@ -1185,7 +1206,7 @@ class SyncApp:
                         widget.grid_remove()
                 if self.branch_button.winfo_manager():
                     self.branch_button.pack_forget()
-                empty_hint = "点击侧栏的「＋」添加 Git 仓库或普通文件夹"
+                empty_hint = "点击侧栏的「＋」选择目录，自动识别 Git 仓库或普通文件夹"
                 if self.log_empty_sub.cget("text") != empty_hint:
                     self.log_empty_sub.configure(text=empty_hint)
                 self.set_busy(self.busy)
@@ -1436,21 +1457,20 @@ class SyncApp:
     def add_project(self):
         if not self.ready or self.busy or not self.leave_name_editor():
             return
-        kind = self.choose_project_kind()
-        if kind is None:
-            return
+        self.branch_menu.close()
         selected = filedialog.askdirectory(
-            parent=self.root,
-            title="添加本地 Git 仓库" if kind == KIND_GIT else "添加普通文件夹",
+            parent=self.root, title="选择项目目录",
             initialdir=str(Path.home()), mustexist=True,
         )
         if not selected:
             return
         try:
-            target = find_repository(selected) if kind == KIND_GIT else inspect_folder(selected)
+            target, kind = detect_project(selected)
+            if kind == KIND_GIT:
+                require_repository_root(target)
         except (SyncError, OSError, ValueError) as error:
             self.set_status("添加项目失败", failed=True)
-            self.write_log(str(error))
+            self.write_log(str(error), failed=True)
             return
 
         projects = self.settings.projects
@@ -1467,47 +1487,10 @@ class SyncApp:
                 index += 1
             stored = Project(path=str(target), name=name, kind=kind)
             projects = [*projects, stored]
+        elif stored.kind != kind:
+            projects = [replace(item, kind=kind) if item is stored else item for item in projects]
         if self.save_project_choice(replace(self.settings, projects=projects, selected=stored.path), reveal=True):
             self.project_list.focus_set()
-
-    def choose_project_kind(self):
-        """添加前先确定项目类型；取消或按 Esc 返回 None。"""
-        dialog = tk.Toplevel(self.root, background=BACKGROUND)
-        dialog.title("添加项目")
-        dialog.transient(self.root)
-        dialog.resizable(False, False)
-        offset = adopt_macos_window_chrome(dialog)
-        panel = ttk.Frame(dialog, padding=(22, 18 + offset, 22, 16))
-        panel.grid()
-        panel.columnconfigure((0, 1), weight=1, uniform="kinds")
-        ttk.Label(panel, text="添加哪种项目？", font=self.section_font).grid(
-            row=0, column=0, columnspan=2, sticky="w",
-        )
-        ttk.Label(
-            panel, foreground=MUTED, justify="left", wraplength=460,
-            text="Git 仓库只同步已提交的代码；普通文件夹直接打包现有文件，两端各准备一个同名文件夹。",
-        ).grid(row=1, column=0, columnspan=2, sticky="w", pady=(8, 16))
-        chosen = []
-
-        def choose(kind):
-            chosen.append(kind)
-            dialog.destroy()
-
-        ttk.Button(panel, text="Git 仓库", style="Primary.TButton",
-                   command=lambda: choose(KIND_GIT)).grid(row=2, column=0, sticky="ew", padx=(0, 8))
-        ttk.Button(panel, text="普通文件夹", style="Pull.TButton",
-                   command=lambda: choose(KIND_FOLDER)).grid(row=2, column=1, sticky="ew", padx=(8, 0))
-        ttk.Button(panel, text="取消", style="Quiet.TButton", command=dialog.destroy).grid(
-            row=3, column=0, columnspan=2, sticky="e", pady=(12, 0),
-        )
-        dialog.bind("<Escape>", lambda event: dialog.destroy())
-        dialog.grab_set()
-        dialog.update_idletasks()
-        x = self.root.winfo_rootx() + max(0, (self.root.winfo_width() - dialog.winfo_width()) // 2)
-        y = self.root.winfo_rooty() + max(0, (self.root.winfo_height() - dialog.winfo_reqheight()) // 3)
-        dialog.geometry(f"+{x}+{y}")
-        dialog.wait_window()
-        return chosen[0] if chosen else None
 
     def remove_project(self, path=None, *, parent=None):
         """从项目列表移除项目：只清理本机记录，不删除本地文件夹、凭据或远端同步包。"""
@@ -1747,6 +1730,8 @@ class SyncApp:
                 if event == EVENT_DONE:
                     if label == "切换分支":
                         caption = f"已执行 git checkout {completed_branch}；上传和拉取使用这个分支。"
+                    elif completed_kind == KIND_FOLDER and label == "上传":
+                        caption = "文件夹包和校验说明已上传，可在另一台电脑拉取。"
                     elif completed_kind == KIND_FOLDER:
                         caption = "已按远端覆盖同名文件；本地其他文件保留。"
                     else:
@@ -1755,19 +1740,28 @@ class SyncApp:
                 elif event == EVENT_ERROR:
                     self.show_result_banner("error", result, "详细错误见下方同步日志。")
                 else:
-                    caption = ("已终止本次分支切换；请确认仓库状态。" if label == "切换分支"
-                               else "已终止本次同步；重新操作前请确认仓库状态。")
+                    if completed_kind == KIND_FOLDER:
+                        caption = "已停止同步。请核对文件夹内容后再操作。"
+                    else:
+                        caption = ("已终止本次分支切换；请确认仓库状态。" if label == "切换分支"
+                                   else "已终止本次同步；重新操作前请确认仓库状态。")
                     self.show_result_banner("stopped", result, caption)
                 if self.worker is not None:
-                    self.worker.cleanup()
+                    try:
+                        self.worker.cleanup()
+                    except OSError:
+                        # 文件被其他程序占用时仍需恢复窗口，不能把已完成的传输误报为失败。
+                        self.write_log("临时文件未完全清理，请检查文件占用和目录权限。", failed=True)
                     self.worker = None
                 self.set_busy(False)
                 self.render_project_list()
+                # 目录类型已改变时不能把另一种传输标成刚才操作的重试。
+                retry = event == EVENT_ERROR and completed_kind == self.kind
                 self.upload_button.configure(
-                    text="重试上传" if event == EVENT_ERROR and label == "上传" else self.upload_label(),
+                    text="重试上传" if retry and label == "上传" else self.upload_label(),
                 )
                 self.pull_button.configure(
-                    text="重试拉取" if event == EVENT_ERROR and label == "拉取" else self.pull_label(),
+                    text="重试拉取" if retry and label == "拉取" else self.pull_label(),
                 )
                 self.upload_icon.layout()
                 self.pull_icon.layout()

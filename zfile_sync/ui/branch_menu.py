@@ -5,6 +5,7 @@ from tkinter import ttk
 
 from zfile_sync.core.errors import SyncError
 from zfile_sync.infra.git import list_local_branches
+from zfile_sync.services.repository import require_repository_root
 from zfile_sync.ui.icons import ButtonIcon, vector_icon
 from zfile_sync.ui.theme import ACCENT, MENU_BORDER, MENU_FIELD, MUTED, PANEL, SEARCH_HINT, TINT
 from zfile_sync.ui.widgets import PopupPanel, ScrollThumb, attach_tooltip, descends_from, ellipsize
@@ -43,7 +44,7 @@ class BranchMenu:
             if same_anchor:
                 return
         try:
-            branches = list_local_branches(project.path)
+            branches = list_local_branches(require_repository_root(project.path))
         except (SyncError, OSError, ValueError) as error:
             self.app.set_status("读取本地分支失败", failed=True)
             self.app.write_log(str(error))

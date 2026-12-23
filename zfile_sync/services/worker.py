@@ -2,7 +2,6 @@
 
 import json
 import sys
-from pathlib import Path
 
 sys.dont_write_bytecode = True
 
@@ -11,6 +10,7 @@ from zfile_sync.core.models import Connection
 from zfile_sync.infra.credentials import CredentialStore
 from zfile_sync.infra.git import checkout_local_branch
 from zfile_sync.services.protocol import EVENT_DONE, EVENT_ERROR, EVENT_PROGRESS
+from zfile_sync.services.repository import require_repository_root
 from zfile_sync.services.sync_service import run_sync
 
 
@@ -26,7 +26,8 @@ def main():
             if payload.get("kind") != "git":
                 raise SyncError("只有 Git 仓库项目可以切换分支。")
             emit(EVENT_PROGRESS, f"正在切换到分支 {payload['branch']}…")
-            checkout_local_branch(Path(payload["repository"]), payload["branch"])
+            repository = require_repository_root(payload["repository"])
+            checkout_local_branch(repository, payload["branch"])
             emit(EVENT_PROGRESS, f"已切换到分支 {payload['branch']}。")
             emit(EVENT_DONE)
             return 0

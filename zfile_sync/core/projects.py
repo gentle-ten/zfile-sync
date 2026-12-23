@@ -1,10 +1,16 @@
-"""同步项目名的规则，供传输、设置校验和界面共用。"""
+"""同步项目名和普通文件夹的边界，供传输、设置校验和界面共用。"""
 
 import hashlib
 import re
 from pathlib import Path
 
 from zfile_sync.core.errors import SyncError
+
+
+def check_folder_names(names):
+    """工作树的 .git 也可能是文件，任何一层命中都应停止，不能静默漏传或覆盖。"""
+    if any(name.casefold() == ".git" for name in names):
+        raise SyncError("普通文件夹或同步包中含有 .git，已停止同步。请直接添加包含 .git 的仓库根目录。")
 
 
 def validate_project(project):

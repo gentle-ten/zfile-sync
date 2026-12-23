@@ -55,18 +55,22 @@ def branch_ref(branch, repository=None):
 
 def list_local_branches(repository=None):
     """列出本地分支名，供窗口搜索和切换；不包含远程跟踪分支。"""
-    result = run_git("for-each-ref", "--format=%(refname:short)", "refs/heads", repository=repository)
+    # 同名标签会让 refname:short 返回 heads/分支名，只去掉固定的 refs/heads/ 前缀。
+    result = run_git("for-each-ref", "--format=%(refname:strip=2)", "refs/heads", repository=repository)
     return [line for line in result.stdout.splitlines() if line]
 
 
 def checkout_local_branch(repository, branch):
     """切换到已验证存在的本地分支；未提交改动冲突时由 Git 自己拒绝。"""
     ref = f"refs/heads/{branch}"
-    if not branch or run_git("check-ref-format", ref, check=False, repository=repository).returncode:
+    if not branch or branch.startswith("-") or run_git(
+        "check-ref-format", ref, check=False, repository=repository
+    ).returncode:
         raise SyncError("分支名称无效，请重新选择本地分支。")
     if run_git("show-ref", "--verify", "--quiet", ref, check=False, repository=repository).returncode:
         raise SyncError(f"本地分支「{branch}」已不存在，请刷新后重新选择。")
-    run_git("checkout", branch, repository=repository)
+    # 不允许用同名路径或远端分支替代消失的本地分支，也保护被忽略的本地文件。
+    run_git("checkout", "--no-overwrite-ignore", "--no-guess", branch, "--", repository=repository)
 
 
 def create_bundle(path, ref, repository=None):

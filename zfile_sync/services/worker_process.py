@@ -27,6 +27,8 @@ class SyncWorker:
         env = os.environ.copy()
         # 临时包由窗口进程持有，即使同步进程被终止也能清理。
         env.update(TMPDIR=self.directory.name, TMP=self.directory.name, TEMP=self.directory.name)
+        # Popen 的 encoding 只约束窗口端，子进程在 Windows 上可能默认按本地代码页读写。
+        env["PYTHONIOENCODING"] = "utf-8"
         # 工作进程按包内模块路径启动，需要显式把工程根目录放进模块搜索路径。
         env["PYTHONPATH"] = os.pathsep.join(
             part for part in (str(PROJECT_ROOT), env.get("PYTHONPATH", "")) if part
@@ -62,20 +64,27 @@ class SyncWorker:
     def read_results(self):
         """只把结构化进度送回窗口；结束事件需等进程真正退出后再交付。"""
         result = None
-        with self.process.stdout as stream:
-            for line in stream:
-                try:
-                    event, message = json.loads(line)
-                except (ValueError, TypeError):
-                    continue
-                if event not in (EVENT_PROGRESS, EVENT_DONE, EVENT_ERROR) or not isinstance(message, str):
-                    continue
-                if event == "progress":
-                    self.events.put((event, message))
-                else:
-                    result = (event, message)
+        try:
+            with self.process.stdout as stream:
+                for line in stream:
+                    try:
+                        payload = json.loads(line)
+                    except ValueError:
+                        continue
+                    if not isinstance(payload, list) or len(payload) != 2:
+                        continue
+                    event, message = payload
+                    if event not in (EVENT_PROGRESS, EVENT_DONE, EVENT_ERROR) or not isinstance(message, str):
+                        continue
+                    if event == EVENT_PROGRESS:
+                        self.events.put((event, message))
+                    else:
+                        result = (event, message)
+        except (OSError, UnicodeError):
+            # 管道损坏也必须回收进程、通知窗口，避免按钮一直处于忙碌状态。
+            result = None
         code = self.process.wait()
-        if result is None or code not in (0, 1):
+        if result is None or code not in (0, 1) or (code and result[0] == EVENT_DONE):
             result = (EVENT_ERROR, "同步进程意外退出，请点击重试。")
         self.events.put(result)
 

@@ -28,12 +28,19 @@ class IconCanvas(tk.Canvas):
         self.bind("<Configure>", self._queue_paint, add="+")
         self.bind("<Unmap>", self._release_layer, add="+")
         self.bind("<Destroy>", self._destroy_layer, add="+")
-        # 滚动列表移动的是祖先窗口，图层也必须更新裁切范围，不能浮在列表外。
-        self._move_binding = self._owner.bind("<Configure>", self._ancestor_moved, add="+")
+        if self._native_enabled:
+            # 每个顶层窗口只绑定一次。旧版 Tkinter 按 ID 解绑也会移除其他 Configure 回调。
+            if not hasattr(self._owner, "_native_canvases"):
+                canvases = self._owner._native_canvases = set()
 
-    def _ancestor_moved(self, event):
-        if event.widget in self._ancestors:
-            self._queue_paint()
+                def ancestor_moved(event):
+                    # 滚动时移动的是祖先容器，图层要同步更新裁切范围。
+                    for canvas in canvases:
+                        if event.widget in canvas._ancestors:
+                            canvas._queue_paint()
+
+                self._owner.bind("<Configure>", ancestor_moved, add="+")
+            self._owner._native_canvases.add(self)
 
     def _queue_paint(self, event=None):
         if self._native_enabled and self._paint_after is None:
@@ -80,7 +87,8 @@ class IconCanvas(tk.Canvas):
 
     def _destroy_layer(self, event):
         self._release_layer()
-        self._owner.unbind("<Configure>", self._move_binding)
+        if hasattr(self._owner, "_native_canvases"):
+            self._owner._native_canvases.discard(self)
 
     def _set_color(self, layer, selector, color):
         """沿用 Tk 的 sRGB 颜色，避免渐变按钮中的图标出现异色背景。"""

@@ -8,9 +8,10 @@ from http.client import HTTPException
 from pathlib import Path
 
 from zfile_sync.core.errors import SyncError
-from zfile_sync.core.projects import validate_project
-from zfile_sync.infra.git import branch_ref, run_git
+from zfile_sync.core.projects import default_project_name, validate_project
+from zfile_sync.infra.git import branch_ref
 from zfile_sync.infra.zfile_client import ZFile
+from zfile_sync.services.repository import find_repository
 from zfile_sync.transfer.bundle import transfer
 
 
@@ -44,11 +45,12 @@ def main(action):
     parser.add_argument("--project", default=os.environ.get("BUNDLE_SYNC_PROJECT"), help="两端一致的项目名称")
     args = parser.parse_args()
     try:
-        ref = branch_ref(args.branch)
-        root = run_git("rev-parse", "--show-toplevel").stdout.strip()
-        project = args.project or Path(root).name
+        # 显式传入工作目录，让探测、打包和导入都隔离外部 GIT_DIR 等环境变量。
+        root = find_repository(Path.cwd())
+        ref = branch_ref(args.branch, repository=root)
+        project = args.project or default_project_name(root)
         validate_project(project)
-        transfer(action, client_from_environment(), project, ref, args.side)
+        transfer(action, client_from_environment(), project, ref, args.side, repository=root)
         return 0
     except (SyncError, HTTPException, OSError, ValueError) as error:
         print(f"同步失败。{error}", file=sys.stderr)

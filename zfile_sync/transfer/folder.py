@@ -5,13 +5,14 @@ import os
 import re
 import shutil
 import stat
-from pathlib import Path
+from itertools import chain
+from pathlib import Path, PureWindowsPath
 from tempfile import TemporaryDirectory, mkdtemp
 from zipfile import ZIP_DEFLATED, BadZipFile, ZipFile
 
 from zfile_sync.core.checksum import sha256_file
 from zfile_sync.core.errors import SyncError
-from zfile_sync.core.projects import validate_project
+from zfile_sync.core.projects import check_folder_names, validate_project
 from zfile_sync.transfer.common import download_verified, find_file, publish_manifest, write_manifest
 
 
@@ -33,26 +34,60 @@ def archive_names(project):
     return name, f"{name}.json"
 
 
-def _member_name(path, directory):
-    return path.relative_to(directory).as_posix()
+def _raise_walk_error(error):
+    # os.walk 默认跳过无法读取的子目录，不能把漏传的文件夹报告为完整同步。
+    raise error
+
+
+def _is_link(path):
+    """Windows 目录联接和符号链接都可能把读写引到所选目录外。"""
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    return stat.S_ISLNK(info.st_mode) or (
+        os.name == "nt" and info.st_reparse_tag == stat.IO_REPARSE_TAG_MOUNT_POINT
+    )
+
+
+def check_folder_tree(directory):
+    """在后台排查嵌套仓库，不进入链接指向的其他目录。"""
+    directory = Path(directory)
+    check_folder_names(directory.parts)
+    try:
+        for root, dirnames, filenames in os.walk(directory, onerror=_raise_walk_error):
+            check_folder_names(chain(dirnames, filenames))
+            if os.name == "nt":
+                dirnames[:] = [name for name in dirnames if not _is_link(Path(root) / name)]
+    except OSError:
+        raise SyncError("无法完整检查所选文件夹，请检查目录读取权限后重试。") from None
 
 
 def create_archive(directory, path):
     """按相对路径打包普通文件与空目录，不跟随符号链接，避免读到文件夹外内容。"""
     count = total = 0
     try:
+        directory = Path(directory)
+        if _is_link(directory):
+            raise SyncError("上传目录是链接，请核对本地文件夹后重新添加项目。")
+        directory = directory.resolve()
+        check_folder_names(directory.parts)
+        archive_path = Path(path).resolve()
         with ZipFile(path, "w", ZIP_DEFLATED) as archive:
-            for root, dirnames, filenames in os.walk(directory):
+            for root, dirnames, filenames in os.walk(directory, onerror=_raise_walk_error):
                 root_path = Path(root)
-                dirnames[:] = sorted(name for name in dirnames if not (root_path / name).is_symlink())
+                # 预检和实际打包之间也可能新建仓库。
+                check_folder_names(chain(dirnames, filenames))
+                dirnames[:] = sorted(name for name in dirnames if not _is_link(root_path / name))
                 for dirname in dirnames:
-                    archive.write(root_path / dirname, _member_name(root_path / dirname, directory))
+                    entry = root_path / dirname
+                    archive.write(entry, entry.relative_to(directory).as_posix())
                 for filename in sorted(filenames):
                     entry = root_path / filename
-                    # 设备、管道和符号链接不作为文件内容传输。
-                    if entry.is_symlink() or not entry.is_file():
+                    # 如果所选目录包含系统临时目录，不能把正在写入的包也打包进去。
+                    if entry == archive_path or not stat.S_ISREG(entry.lstat().st_mode):
                         continue
-                    archive.write(entry, _member_name(entry, directory))
+                    archive.write(entry, entry.relative_to(directory).as_posix())
                     count += 1
                     total += entry.stat().st_size
     except OSError as error:
@@ -79,7 +114,7 @@ def read_manifest(zfile, item, path, project):
         or manifest.get("project") != project
         or manifest.get("side") not in ("mac", "windows")
         or type(manifest.get("size")) is not int or manifest["size"] <= 0
-        or type(manifest.get("files")) is not int or manifest["files"] < 0
+        or type(manifest.get("files")) is not int or manifest["files"] <= 0
         or not isinstance(manifest.get("sha256"), str)
         or not re.fullmatch(r"[0-9a-f]{64}", manifest["sha256"])
     ):
@@ -113,14 +148,24 @@ def upload(zfile, path, project, side, *, directory=None, progress=print):
 
 
 def _check_member(name):
-    """拒绝绝对路径、盘符和 .. 片段，防止解压写到目标文件夹之外。"""
-    parts = name.split("/")
-    if (
-        not name or name.startswith("/") or "\\" in name or re.match(r"^[A-Za-z]:", name)
-        or any(part in ("", "..") for part in parts[:-1])
-        or parts[-1] == ".."
+    """检查 ZIP 原始名称，拒绝越界路径和解压时会被改名的条目。"""
+    parts = name.removesuffix("/").split("/")
+    check_folder_names(parts)
+    if "\x00" in name or "\\" in name or any(
+        part in ("", ".", "..") or re.match(r"^[A-Za-z]:", part) for part in parts
     ):
         raise SyncError(f"文件夹包包含可疑路径「{name}」，已停止拉取，本地文件未改动。")
+    if os.name == "nt":
+        for part in parts:
+            if hasattr(os.path, "isreserved"):
+                invalid = os.path.isreserved(part)
+            else:
+                invalid = (
+                    re.search(r'[<>:"|?*\x00-\x1f]', part) or part.endswith((" ", "."))
+                    or PureWindowsPath(part).is_reserved()
+                )
+            if invalid:
+                raise SyncError(f"Windows 无法保留文件名「{name}」。请在发送端改名后重新上传。")
 
 
 def _restore_modes(entries, staging):
@@ -128,34 +173,50 @@ def _restore_modes(entries, staging):
         return
     for info in entries:
         mode = info.external_attr >> 16
-        if info.create_system != 3 or not mode:
+        # 临时目录必须保持可遍历、可移出文件，不能提前套用发送端只读目录的权限。
+        if info.is_dir() or info.create_system != 3 or not mode:
             continue
-        target = staging.joinpath(*info.filename.rstrip("/").split("/"))
+        target = staging / info.filename
         try:
-            os.chmod(target, stat.S_IMODE(mode))
+            os.chmod(target, mode & 0o777)
         except OSError:
             pass
 
 
-def _check_conflicts(staging, directory):
+def _check_conflicts(staging, directory, file_count):
     """先确认没有文件与文件夹互相冲突，避免覆盖到一半才失败。"""
-    for root, dirnames, filenames in os.walk(staging):
-        relative = Path(root).relative_to(staging)
-        for name in dirnames + filenames:
-            target = directory / relative / name
-            wants_directory = name in dirnames
-            if target.is_symlink():
+    extracted = 0
+    for root, dirnames, filenames in os.walk(staging, onerror=_raise_walk_error):
+        target_root = directory / Path(root).relative_to(staging)
+        extracted += len(filenames)
+        folders = set(dirnames)
+        writable = not target_root.exists() or os.access(target_root, os.W_OK)
+        for name in chain(dirnames, filenames):
+            target = target_root / name
+            if _is_link(target):
                 raise SyncError(f"本地「{target}」是链接，与远端内容冲突。请先处理后再拉取；本次未覆盖任何文件。")
-            if target.exists() and target.is_dir() != wants_directory:
-                local = "文件夹" if target.is_dir() else "文件"
+            exists = target.exists()
+            wants_directory = name in folders
+            if exists and target.is_dir() != wants_directory:
+                local = "文件夹" if not wants_directory else "文件"
                 remote = "文件夹" if wants_directory else "文件"
                 raise SyncError(f"本地「{target.name}」是{local}，远端是{remote}。请先处理后再拉取；本次未覆盖任何文件。")
+            if exists and wants_directory:
+                continue
+            # 提前发现已知的只读冲突。POSIX 替换文件需要父目录可写，Windows 还要检查文件属性。
+            if not writable:
+                raise SyncError(f"无法写入「{target_root}」。请检查目录权限后再拉取，本次未覆盖任何文件。")
+            if os.name == "nt" and exists and not os.access(target, os.W_OK):
+                raise SyncError(f"「{target.name}」是只读文件。请检查文件权限后再拉取，本次未覆盖任何文件。")
+    # 在大小写不敏感的磁盘上，两个 ZIP 条目可能解压成同一个文件。
+    if extracted != file_count:
+        raise SyncError("解压后的文件数不符。请检查重名或仅大小写不同的文件后重新上传，本地文件未改动。")
 
 
 def _merge(staging, directory):
     """逐项替换同名文件；本地多出的文件保留，不做删除。"""
     added = replaced = 0
-    for root, dirnames, filenames in os.walk(staging):
+    for root, dirnames, filenames in os.walk(staging, onerror=_raise_walk_error):
         relative = Path(root).relative_to(staging)
         target_root = directory / relative
         target_root.mkdir(parents=True, exist_ok=True)
@@ -177,11 +238,16 @@ def _merge(staging, directory):
     return added, replaced
 
 
-def extract_archive(archive, directory):
+def extract_archive(archive, directory, *, expected_files=None):
     """解压到目标同级的临时目录并校验，再覆盖本地同名文件。"""
     directory = Path(directory)
+    if _is_link(directory):
+        raise SyncError("接收目录是链接，请核对本地文件夹后重新添加项目。")
     if directory.exists() and not directory.is_dir():
         raise SyncError(f"本地「{directory}」不是文件夹，无法接收内容。")
+    # 下载期间本地目录可能已经变化，覆盖前复核，旧版上传的包也要逐项检查。
+    if directory.exists():
+        check_folder_tree(directory)
     directory.parent.mkdir(parents=True, exist_ok=True)
     staging = Path(mkdtemp(prefix=".zfile-folder-sync-", dir=directory.parent))
     try:
@@ -189,12 +255,15 @@ def extract_archive(archive, directory):
             with ZipFile(archive) as source:
                 entries = source.infolist()
                 for info in entries:
-                    _check_member(info.filename)
+                    _check_member(info.orig_filename)
+                file_count = sum(not info.is_dir() for info in entries)
+                if not file_count or (expected_files is not None and file_count != expected_files):
+                    raise SyncError("文件夹包为空或文件数与校验说明不符，请在发送端重新上传。")
                 source.extractall(staging)
         except BadZipFile:
             raise SyncError("文件夹包无法解压，可能没有完整上传。请让发送端重新上传后再拉取。") from None
+        _check_conflicts(staging, directory, file_count)
         _restore_modes(entries, staging)
-        _check_conflicts(staging, directory)
         return _merge(staging, directory)
     finally:
         shutil.rmtree(staging, ignore_errors=True)
@@ -228,7 +297,7 @@ def receive(zfile, path, project, side, *, directory=None, progress=print):
         changed_error="同步包在下载期间已更新，请重新拉取；本地文件未改动。",
     )
     progress(f"正在解压并覆盖 {manifest['files']} 个文件…")
-    added, replaced = extract_archive(path, directory)
+    added, replaced = extract_archive(path, directory, expected_files=manifest["files"])
     progress(f"已拉取 {manifest['files']} 个文件：新增 {added} 个，覆盖 {replaced} 个；本地其他文件保留。")
 
 

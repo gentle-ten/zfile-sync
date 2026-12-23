@@ -1,8 +1,8 @@
-"""通过 ZFile 的用户接口传输同一目录中的 bundle。"""
+"""通过 ZFile 用户接口传输同步包和校验说明。"""
 
 import json
 import shutil
-from http.client import HTTPException
+from http.client import HTTPException, IncompleteRead
 from itertools import chain
 from time import monotonic, sleep
 from urllib.error import HTTPError, URLError
@@ -10,7 +10,9 @@ from urllib.parse import urljoin, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 from uuid import uuid4
 
+from zfile_sync.core.connections import connection_location, http_origin
 from zfile_sync.core.errors import SyncError
+from zfile_sync.core.models import Connection
 
 
 CONNECTION_TIMEOUT = 10
@@ -38,19 +40,10 @@ class NoRedirect(HTTPRedirectHandler):
 class ZFile:
     def __init__(self, site, storage, folder, *, token="", folder_password="", progress=print,
                  refresh_login=None):
-        self.base = site.rstrip("/")
-        base_url = urlsplit(self.base)
-        if (
-            base_url.scheme not in ("http", "https")
-            or not base_url.hostname
-            or base_url.username is not None
-            or base_url.query
-            or base_url.fragment
-        ):
-            raise SyncError("请填写 ZFile 站点根地址。")
-        if not storage or not folder.startswith("/"):
-            raise SyncError("请填写存储源和以 / 开头的目录。")
-        self.directory = {"storageKey": storage, "path": folder}
+        location, storage, _ = connection_location(Connection(site, storage, folder))
+        self.base = site.strip().rstrip("/")
+        self.origin = location[:3]
+        self.directory = {"storageKey": storage, "path": folder.strip()}
         if folder_password:
             self.directory["password"] = folder_password
         self.opener = build_opener(NoRedirect())
@@ -58,6 +51,17 @@ class ZFile:
         self.progress = progress
         # 桌面层负责读取本机密码及保存新令牌；网络层不接触系统凭据库。
         self.refresh_login = refresh_login
+
+    @property
+    def token(self):
+        return self._token
+
+    @token.setter
+    def token(self, value):
+        # 在写入凭据库或交给 HTTP 库前拦截异常值，避免请求头错误把令牌原文带入日志。
+        if not isinstance(value, str) or not value.isascii() or not value.isprintable() or value.isspace():
+            raise SyncError("ZFile 登录令牌格式无效，请核对账号和登录设置。")
+        self._token = value
 
     def login(self, username, password):
         """在当前操作中用本机输入的账号密码换取会话令牌。"""
@@ -76,15 +80,13 @@ class ZFile:
         """验证服务端返回的地址，确保会话令牌只发给已配置的站点。"""
         if not isinstance(value, str) or not value:
             raise SyncError("ZFile 没有返回有效的文件地址。")
-        url = urljoin(self.base + "/", value)
-        expected = urlsplit(self.base)
-        actual = urlsplit(url)
-        if (
-            actual.scheme != expected.scheme
-            or actual.hostname != expected.hostname
-            or actual.port != expected.port
-            or actual.username is not None
-        ):
+        try:
+            url = urljoin(self.base + "/", value)
+            actual = urlsplit(url)
+            origin = http_origin(actual)
+        except ValueError:
+            raise SyncError("ZFile 没有返回有效的文件地址。") from None
+        if origin != self.origin or actual.username is not None or "\\" in url:
             raise SyncError("文件地址和站点地址不同。请核对 ZFile 站点地址和存储源设置。")
         return url
 
@@ -133,10 +135,10 @@ class ZFile:
             except HTTPError as error:
                 # 站点把目录密码等业务错误放在 HTTP 500 中，仍需解析 JSON 给出操作提示。
                 try:
-                    if error.code == 401 and operation != "登录":
-                        raise LoginRequired()
                     if error.headers is not None and error.headers.get_content_type() == "application/json":
                         self.json_data(error, operation)
+                    if error.code == 401 and operation != "登录":
+                        raise LoginRequired()
                 finally:
                     error.close()
                 # 权限、地址等错误需要修改设置，重复提交无法解决。
@@ -162,23 +164,29 @@ class ZFile:
 
     @staticmethod
     def json_data(response, operation):
+        status = getattr(response, "code", None)
         try:
             body = json.load(response)
         except (ValueError, UnicodeError):
+            if status == 401 and operation != "登录":
+                raise LoginRequired() from None
             raise SyncError(
                 f"ZFile {operation}返回的不是接口数据。请确认站点地址和服务端接口配置后重试。"
             ) from None
         if not isinstance(body, dict) or str(body.get("code")) != "0":
             code = body.get("code") if isinstance(body, dict) else None
             code = str(code) if str(code).isdigit() else "未知"
-            if code in LOGIN_REQUIRED_CODES and operation != "登录":
-                raise LoginRequired()
             if code == "405":
                 raise SyncError(
                     "共享目录需要独立的密码。请在对应 ZFile 设置中填写“共享目录密码”并保存后重试。"
                 )
             if code == "406":
                 raise SyncError("共享目录密码不正确。请核对网页访问该文件夹时使用的密码，再到 ZFile 设置中修改。")
+            # HTTP 状态与业务码冲突时，明确的权限和目录密码错误不能清掉登录缓存。
+            if status != 403 and code != "403" and operation != "登录" and (
+                status == 401 or code in LOGIN_REQUIRED_CODES
+            ):
+                raise LoginRequired()
             hint = "请检查账号和密码。" if operation == "登录" else "请检查账号权限和目录设置。"
             raise SyncError(f"ZFile {operation}失败（业务码 {code}）。{hint}")
         return body.get("data")
@@ -230,10 +238,10 @@ class ZFile:
                         "Content-Length": str(len(prefix) + size + len(suffix)),
                     },
                 )
-                with self.open(request, "上传 bundle") as response:
-                    self.json_data(response, "上传 bundle")
+                with self.open(request, "上传文件") as response:
+                    self.json_data(response, "上传文件")
 
-        self._with_login("上传 bundle", send)
+        self._with_login("上传文件", send)
 
     def list_files(self):
         data = self.post("/api/storage/files", self.directory, "获取目录")
@@ -246,7 +254,7 @@ class ZFile:
 
         def send():
             # 每次下载覆盖上次的残缺文件，避免重试后拼接出损坏的 bundle。
-            with self.open(Request(url), "下载 bundle") as response:
+            with self.open(Request(url), "下载文件") as response:
                 prefix = b""
                 headers = getattr(response, "headers", None)
                 if headers is not None and headers.get_content_type() == "application/json":
@@ -263,5 +271,9 @@ class ZFile:
                 with path.open("wb") as destination:
                     destination.write(prefix)
                     shutil.copyfileobj(response, destination)
+                # 分块 read 遇到提前断流可能只返回空字节，已声明的长度未读完时重试本次下载。
+                remaining = getattr(response, "length", None)
+                if isinstance(remaining, int) and remaining > 0:
+                    raise IncompleteRead(b"", remaining)
 
-        self._with_login("下载 bundle", send)
+        self._with_login("下载文件", send)

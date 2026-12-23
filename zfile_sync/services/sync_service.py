@@ -1,7 +1,6 @@
 """复核同步目标并分派到 Git bundle 或普通文件夹传输。"""
 
 from http.client import HTTPException
-from pathlib import Path
 
 from zfile_sync.core.constants import DEFAULT_SIDE, KIND_FOLDER, KIND_GIT
 from zfile_sync.core.errors import SyncError
@@ -9,6 +8,7 @@ from zfile_sync.core.projects import default_project_name, validate_project
 from zfile_sync.infra.zfile_client import LoginRequired, ZFile
 from zfile_sync.services.repository import inspect_folder, inspect_repository
 from zfile_sync.transfer.bundle import receive, transfer, upload
+from zfile_sync.transfer.folder import check_folder_tree
 from zfile_sync.transfer.folder import receive as receive_folder
 from zfile_sync.transfer.folder import transfer as transfer_folder
 from zfile_sync.transfer.folder import upload as upload_folder
@@ -52,14 +52,14 @@ def run_sync(
 
     token_changed 由工作进程写入本机凭据库，不将令牌送回窗口事件或配置文件。
     """
-    ref = ""
+    if action not in ("upload", "pull"):
+        raise SyncError("无法识别同步操作，请重新选择上传或拉取。")
     if kind == KIND_FOLDER:
-        repository = inspect_folder(repository)
+        repository = inspect_folder(repository, saved=True)
+        progress("正在检查文件夹中是否包含 Git 仓库…")
+        check_folder_tree(repository)
     elif kind == KIND_GIT:
-        selected_root = Path(repository).resolve()
-        repository, active_branch = inspect_repository(selected_root)
-        if repository != selected_root:
-            raise SyncError("保存的仓库位置已经变更。请重新添加正确的 Git 仓库。")
+        repository, active_branch = inspect_repository(repository)
         if active_branch != branch:
             raise SyncError(f"当前分支已变为 {active_branch}。请重新选择该项目后同步。")
         ref = f"refs/heads/{active_branch}"
@@ -67,7 +67,6 @@ def run_sync(
         raise SyncError("项目类型无效，请重新添加项目。")
     project = project.strip() or default_project_name(repository)
     validate_project(project)
-    operation = {"upload": upload, "pull": receive}[action]
     try:
         client = _open_client(
             site, storage, folder, username=username, password=password, folder_password=folder_password,
@@ -75,10 +74,11 @@ def run_sync(
         )
         if kind == KIND_FOLDER:
             transfer_folder(
-                {"upload": upload_folder, "pull": receive_folder}[action], client, project, DEFAULT_SIDE,
+                upload_folder if action == "upload" else receive_folder, client, project, DEFAULT_SIDE,
                 directory=repository, progress=progress,
             )
         else:
+            operation = upload if action == "upload" else receive
             transfer(operation, client, project, ref, DEFAULT_SIDE, repository=repository, progress=progress)
     except LoginRequired:
         # 新登录后仍被拒绝时清除缓存，结束当前操作，不重复执行整次同步。
