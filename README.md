@@ -13,9 +13,9 @@ Mac 与 Windows 共用的多项目同步工具。通过共同可访问的 ZFile 
 | 复制到其他电脑 | 复制整个文件夹，保留所有源码、`assets` 和启动入口 |
 | 修改后检查文件（开发用） | 运行 `python3 -B build_packages.py`；原 `Build Packages` 双击入口也只校验文件，不再生成 ZIP |
 
-两端需要带 Tkinter 的 Python 3.9+；Mac 的 Tk 至少为 8.6。Git 仓库项目还需要系统 Git，普通文件夹项目不需要。工具可以直接打开，公共目录无需账号；站点需要验证时在连接设置中填写。
+两端需要 Python 3.9+；界面运行库使用随文件夹分发的 PySide6（`vendor/macos`、`vendor/windows`），不需要另装 Tkinter 或 PySide6。Git 仓库项目还需要系统 Git，普通文件夹项目不需要。工具可以直接打开，公共目录无需账号；站点需要验证时在连接设置中填写。
 
-Windows 入口适用于 x64（64 位）系统。日常双击 `ZFile 代码同步.exe`，不打开命令窗口，可为它创建桌面快捷方式；继续使用电脑上已有的 Python 和 Git。请保持 EXE、`assets` 和全部 `.py` 文件在同一文件夹，不单独复制 EXE 或 `.app`；`Start Git Sync.cmd` 只在启动异常时用于查看诊断信息。
+Windows 入口适用于 x64（64 位）系统。日常双击 `ZFile 代码同步.exe`，不打开命令窗口，可为它创建桌面快捷方式；继续使用电脑上已有的 Python 和 Git。请保持 EXE、`assets`、`vendor` 和全部 `.py` 文件在同一文件夹，不单独复制 EXE 或 `.app`；`Start Git Sync.cmd` 只在启动异常时用于查看诊断信息。
 
 Mac 应用图标在启动前使用浅薰衣草底色；运行中的窗口与 Dock 使用紫色图标（Windows 任务栏同样使用紫色）。关闭窗口、按 `⌘Q` 或从 Dock 退出，都会先停止当前同步及 Git 子进程，再退出应用。本机的 `Start Git Sync.command` 已改为指向同一个 `.app` 的 Finder 快捷方式，双击这两个入口均不打开终端；原脚本保留为 `Start Git Sync.sh`，供命令行备用。
 
@@ -29,9 +29,9 @@ Mac 应用图标在启动前使用浅薰衣草底色；运行中的窗口与 Doc
 
 在搜索结果中切换项目会保留搜索词。主界面并排显示本地路径和 ZFile 目录，鼠标停留可查看完整值。左侧复制图标复制本地路径，右侧外链图标在浏览器打开共享目录。点击 **去设置** 可修改当前生效的连接，侧栏底部始终打开默认连接。Git 项目可点标题右侧的分支名或箭头切换本地分支。
 
-分支下拉采用白底搜索框和透明圆角外层，点击外部或按 Esc 可收起。移动、缩放或隐藏主窗口时也会自动收起。Mac 侧栏品牌图标使用原生路径和渐变绘制，适配 Retina 屏幕。
+分支下拉采用白底搜索框和圆角浮层，点击外部或按 Esc 可收起。移动、缩放或隐藏主窗口时也会自动收起。品牌图标与线条图标由矢量路径按设备像素绘制，适配 Retina 和系统显示缩放。
 
-Mac 和 Windows 都对线条图标、状态点、设置开关、滚动条和卡片圆角做抗锯齿处理。设置弹窗在 Mac 隐藏左上角三色窗口按钮，可点底部 **取消** 或按 Esc 关闭，点 **保存设置** 保存后关闭。
+界面使用 Qt 绘制：文字、圆角卡片、渐变按钮、输入框、状态点、设置开关、滚动条与分支浮层在高分屏和系统缩放下都保持清晰。设置弹窗使用系统标题栏，可点底部 **取消** 或按 Esc 关闭，点 **保存设置** 保存后关闭。
 
 在项目行点右键、聚焦后按 Delete／BackSpace，或在「项目设置」左下角点「移除项目」，确认后仅移除本机列表记录。本地文件夹、共享目录和已上传的同步包保持不变。macOS 上可拖动顶部空白区域移动窗口。
 
@@ -50,9 +50,11 @@ ZFile 代码同步/
 ├── README.md                    本说明与入口
 ├── AGENTS.md                    后续协作与代码修改约定
 ├── CHANGELOG.md                 更新记录
-├── ZFile 代码同步.app             Mac 无终端启动入口（原生启动器，内嵌 Python/Tk）
+├── ZFile 代码同步.app             Mac 无终端启动入口（原生启动器，嵌入 Python）
 ├── assets/app-icon.png          运行中的窗口／任务栏图标（紫色）
 ├── assets/app-icon-launch.png   启动前图标（浅薰衣草，用于 Mac ICNS 与 Windows EXE）
+├── vendor/macos/                 macOS 界面运行库（PySide6-Essentials 6.10.1 精简版）
+├── vendor/windows/               Windows x64 界面运行库（PySide6-Essentials 6.10.1 精简版）
 ├── Start Git Sync.command       本机 Mac 应用快捷方式
 ├── Start Git Sync.sh            Mac 命令行备用脚本
 ├── ZFile 代码同步.exe             Windows 无命令窗口启动入口
@@ -63,11 +65,11 @@ ZFile 代码同步/
 ├── build_macos_launcher.py      仅在 Mac 启动器修改后重建，需 macOS 26+ SDK
 ├── Build Packages.command       Mac 开发检查入口（保留旧名）
 ├── Build Packages.cmd           Windows 开发检查入口（保留旧名）
-├── build_packages.py            校验共用文件夹，不生成副本
+├── build_packages.py            校验共用文件夹与运行库，不生成副本
 ├── sync_app.py                  桌面窗口启动入口（薄壳）
 ├── upload.py、import.py         命令行上传／导入入口（薄壳）
 ├── zfile_sync/                  分层实现：core／infra／transfer／services／ui
-├── pyproject.toml               工程元数据（Python 3.9+，无第三方依赖）
+├── pyproject.toml               工程元数据（Python 3.9+，界面运行库随 vendor 分发）
 └── docs/
     ├── 使用说明.md
     └── 开发说明.md
@@ -80,4 +82,4 @@ ZFile 代码同步/
 - [AGENTS.md](AGENTS.md)：让后续接手的代码助手先读取的项目约定。
 - [更新记录](CHANGELOG.md)：记录已经完成的功能与整理变更。
 
-项目列表和连接设置继续保存在当前系统的配置目录，密码与 token 保存在系统凭据库。移动或更新工具文件夹不影响本机已有配置；复制文件夹到另一台电脑不会复制这些私有数据，使用该电脑自己的项目路径和连接设置。
+项目列表和连接设置继续保存在当前系统的配置目录，密码与 token 保存在系统凭据库。移动或更新工具文件夹不影响本机已有配置；复制文件夹到另一台电脑不会复制这些私有数据，使用该电脑自己的项目路径和连接设置。`vendor/` 运行库随文件夹整体复制，两个平台的目录都要保留。

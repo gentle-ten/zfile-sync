@@ -1,5 +1,14 @@
 # 更新记录
 
+## 2026-12-23 界面迁移到 PySide6
+
+- 桌面界面由 Tkinter 迁移到随文件夹分发的 PySide6-Essentials 6.10.1（配 shiboken6）：窗口、按钮、输入框、卡片、开关、滚动条、项目列表、日志、设置弹窗和分支浮层全部改为 Qt 控件与 QPainter 矢量自绘。文字、圆角、渐变、图标与高亮在 Retina 屏幕和系统显示缩放下按设备像素绘制，去掉 Tk 圆角位图、`8×8` 采样底板和原生图层／栅格回退两套绘制路径。
+- 新增 `zfile_sync/ui/runtime.py`：按平台把 `vendor/macos` 或 `vendor/windows` 加入模块搜索路径，缺失时在创建窗口前给出系统提示。`sync_app.py` 先确认运行库再加载 `zfile_sync.ui.app`。
+- 运行库放在 `vendor/macos`（98 MB）与 `vendor/windows`（157 MB），随程序文件夹整体复制；删除了 `.pyi` 存根、QML／Quick、翻译、设计器与命令行工具及未使用的框架／扩展。`vendor/` 已加入 `.gitignore`，不进入 Git；`build_packages.py` 增加 `VENDOR_FILES` 检查。
+- 删除旧的 Tk 绘制模块 `ui/canvas.py`、`ui/graphics.py`、`ui/raster.py`；新增 `ui/native.py` 用 `ctypes` 适配 macOS 全尺寸标题栏（交通灯浮在浅薰衣草侧栏上方），保留设置弹窗系统标题栏。主窗口、设置弹窗、分支浮层、名称原位编辑、错误提示、忙碌禁用、结果横幅、3 秒成功提醒、日志贴底与手动暂停、移除确认与凭据回填逻辑保持原有行为。
+- `mac_launcher.c` 不再要求 Python 带 Tkinter，改为检查 Python 3.9+ 与 `vendor/macos/PySide6/__init__.py`，并已用 `build_macos_launcher.py` 重建 `.app` 启动器（SDK 27.3，arm64 + x86_64）。`windows_launcher.c` 同步去掉 Tkinter 检查并增加 `vendor\windows` 运行库检查；本轮未能从网络取得 Zig 编译器，Windows EXE 未重建，旧 EXE 仍会先检查 Python 是否带 Tkinter 再启动 `sync_app.py`，取得 Zig 后运行 `build_windows_launcher.py --zig <路径>` 即可更新。
+- 本机 macOS 自检：真实窗口截屏核对主界面（Git／普通文件夹、最小 960×700、多行日志与滚动条、长项目列表）、默认与项目设置（继承切换与高度自适应、账号开关、密码显隐、清除目录密码、保存失败提示）、移除确认（含从设置发起并关闭设置）、分支浮层（筛选、空结果、长分支省略、Esc 焦点恢复）、侧栏搜索与鼠标／键盘切换、300 毫秒合并保存、临时仓库真实执行 `git checkout` 的后台 worker 轮询、结果横幅与成功提醒 3 秒回收、忙碌时关闭窗口停止并回收进程、`QEvent.Quit` 退出、日志贴底与手动滚动暂停；`build_packages.py` 通过。未访问真实 ZFile、系统凭据或业务仓库；未在 Windows 实机或旧版 macOS 上运行验证。
+
 ## 同步日志滚动定位
 
 - 同步完成后结果横幅出现会压缩日志区高度，导致原先贴底的日志裁掉末尾记录。日志高度变化时保持贴底，手动滚动或按键后暂停自动跟随，写入新日志时恢复。

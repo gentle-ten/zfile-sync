@@ -40,11 +40,9 @@ PACKAGE_FILES = (
     "zfile_sync/ui/__init__.py",
     "zfile_sync/ui/app.py",
     "zfile_sync/ui/branch_menu.py",
-    "zfile_sync/ui/canvas.py",
-    "zfile_sync/ui/graphics.py",
-    "zfile_sync/ui/raster.py",
     "zfile_sync/ui/icons.py",
     "zfile_sync/ui/native.py",
+    "zfile_sync/ui/runtime.py",
     "zfile_sync/ui/settings_dialog.py",
     "zfile_sync/ui/theme.py",
     "zfile_sync/ui/widgets.py",
@@ -65,6 +63,19 @@ MAC_FILES = (
     f"{APP_NAME}/Contents/Resources/app-icon.icns",
 )
 ASSET_FILES = ("assets/app-icon.png", "assets/app-icon-launch.png")
+# 界面运行库按平台随文件夹分发（PySide6 6.10.1 精简版），这里只检查入口与核心模块存在。
+VENDOR_FILES = (
+    "vendor/macos/PySide6/__init__.py",
+    "vendor/macos/PySide6/QtCore.abi3.so",
+    "vendor/macos/PySide6/QtGui.abi3.so",
+    "vendor/macos/PySide6/QtWidgets.abi3.so",
+    "vendor/macos/shiboken6/__init__.py",
+    "vendor/windows/PySide6/__init__.py",
+    "vendor/windows/PySide6/QtCore.pyd",
+    "vendor/windows/PySide6/QtGui.pyd",
+    "vendor/windows/PySide6/QtWidgets.pyd",
+    "vendor/windows/shiboken6/__init__.py",
+)
 WINDOWS_FILES = ("ZFile 代码同步.exe", "Start Git Sync.cmd")
 
 
@@ -108,9 +119,14 @@ def collect_files(root):
     if not files[MAC_FILES[2]].startswith(b"icns"):
         raise ValueError("Mac 应用图标格式无效。")
     validate_windows_launcher(files[WINDOWS_FILES[0]])
+    for name in VENDOR_FILES:
+        path = root / name
+        if path.is_symlink() or not path.is_file():
+            raise ValueError(f"缺少界面运行库文件（请保留完整 vendor 目录）：{name}")
     resources = root / APP_NAME / "Contents/Resources"
-    if any((resources / name).exists() for name in RUNTIME_FILES) or (resources / "zfile_sync").exists():
-        raise ValueError("Mac 应用内存在另一份运行源码。两个系统应共用根目录源码，请先核对文件。")
+    if (any((resources / name).exists() for name in RUNTIME_FILES)
+            or (resources / "zfile_sync").exists() or (resources / "vendor").exists()):
+        raise ValueError("Mac 应用内存在另一份运行源码或运行库。两个系统应共用根目录文件，请先核对文件。")
     if os.name != "nt" and not (root / MAC_FILES[1]).stat().st_mode & 0o111:
         raise ValueError("Mac 启动器缺少执行权限。")
     if not files[MAC_FILES[1]].startswith(MACHO_MAGIC):

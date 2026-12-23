@@ -1,65 +1,23 @@
-"""矢量图标路径、品牌标志与按钮图标叠加，全部用路径生成，不引入图片依赖。"""
+"""矢量图标与品牌标志：沿用既有路径数据，由 QPainter 按设备像素直接绘制。"""
 
-import ctypes
 import math
-import tkinter as tk
+from functools import lru_cache
 
-from zfile_sync.ui.canvas import IconCanvas
-from zfile_sync.ui.graphics import _gradient_tile, blend_color
-from zfile_sync.ui.native import _NSRect, _NSPoint, _graphics, _objc, _objc_send
-
-
-class _BrandCanvas(IconCanvas):
-    """Mac 上以原生渐变和路径绘制品牌标志，缩放时不放大位图。"""
-
-    def __init__(self, parent, size, background, start, end):
-        self.brand_colors = (start, end)
-        self.brand_radius = round(size * 0.24)
-        super().__init__(parent, width=size, height=size, background=background,
-                         highlightthickness=0, takefocus=False)
-
-    def _paint_item(self, item, dx, dy, width, height):
-        if self.type(item) != "image":
-            return super()._paint_item(item, dx, dy, width, height)
-        # Tk 的位图仅用于非 Mac 回退；原生图层直接生成同样的渐变底板。
-        gradient = _objc_send(_objc().objc_getClass(b"CAGradientLayer"), "layer")
-        _objc_send(gradient, "setFrame:", _NSRect(dx, dy, width, height),
-                   restype=None, argtypes=(_NSRect,))
-        _objc_send(gradient, "setCornerRadius:", float(self.brand_radius),
-                   restype=None, argtypes=(ctypes.c_double,))
-        _objc_send(gradient, "setMasksToBounds:", True, restype=None, argtypes=(ctypes.c_bool,))
-        _objc_send(gradient, "setStartPoint:", _NSPoint(0, 1), restype=None, argtypes=(_NSPoint,))
-        _objc_send(gradient, "setEndPoint:", _NSPoint(1, 0), restype=None, argtypes=(_NSPoint,))
-        graphics = _graphics()
-        colors = []
-        try:
-            for color in self.brand_colors:
-                colors.append(graphics.CGColorCreateSRGB(*(v / 65535 for v in self.winfo_rgb(color)), 1.0))
-            values = (ctypes.c_void_p * len(colors))(*colors)
-            array = _objc_send(_objc().objc_getClass(b"NSArray"), "arrayWithObjects:count:", values,
-                               len(colors), argtypes=(ctypes.POINTER(ctypes.c_void_p), ctypes.c_ulong))
-            _objc_send(gradient, "setColors:", array, restype=None, argtypes=(ctypes.c_void_p,))
-        finally:
-            for color in colors:
-                graphics.CGColorRelease(color)
-        _objc_send(self._native_layer, "addSublayer:", gradient, restype=None, argtypes=(ctypes.c_void_p,))
+from PySide6.QtCore import QPointF, QRectF, Qt, Signal
+from PySide6.QtGui import (
+    QColor, QIcon, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap,
+)
+from PySide6.QtWidgets import QWidget
 
 
-def brand_logo(parent, size, *, background, start="#887afb", end="#4943bb"):
-    """共用图形路径，使用原生图层或抗锯齿位图绘制。"""
-    canvas = _BrandCanvas(parent, size, background, start, end)
-    tile = _gradient_tile(canvas, size, round(size * 0.24), start, end, background)
-    canvas.create_image(0, 0, anchor="nw", image=tile)
-    canvas.image = tile
-    unit = size / 30
-    for angle in (22, 202):
-        canvas.create_arc(5 * unit, 5 * unit, 25 * unit, 25 * unit, start=angle, extent=152,
-                          style="arc", outline="#ffffff", width=1.7 * unit)
-    for points in ((20, 11, 25, 13, 25, 8), (5, 17, 10, 19, 5, 22)):
-        canvas.create_polygon(*(v * unit for v in points), fill="#ffffff", outline="")
-    for points in ((13, 13, 10, 15, 13, 17), (17, 13, 20, 15, 17, 17)):
-        canvas.create_line(*(v * unit for v in points), fill="#dedbff", width=1.2 * unit, capstyle="round")
-    return canvas
+def blend_color(color, target, ratio):
+    """按比例把颜色混向目标色，用于图标浅色填充和悬停变化。"""
+    ratio = max(0.0, min(1.0, ratio))
+    values = [
+        int(color[index:index + 2], 16) * (1 - ratio) + int(target[index:index + 2], 16) * ratio
+        for index in (1, 3, 5)
+    ]
+    return "#" + "".join(f"{round(value):02x}" for value in values)
 
 
 _STROKE = 2.0
@@ -195,56 +153,78 @@ _ICONS = {
 }
 
 
-def _draw_path(canvas, ops, s, color, offset=(0, 0)):
-    """把描边路径画到 Canvas：圆头圆角、像素宽度随尺寸缩放，Retina 下按物理像素抗锯齿。"""
-    width = max(1.0, _STROKE * s)
-    ox, oy = offset
+def _make_pen(color, width):
+    pen = QPen(QColor(color), width)
+    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+    return pen
+
+
+def _stroke_ops(painter, ops, color, width):
+    """按 24×24 坐标系绘制描边路径，调用方已缩放到目标尺寸。"""
+    pen = _make_pen(color, width)
     for op in ops:
         kind = op[0]
         if kind == "line":
             _, x0, y0, x1, y1 = op
-            canvas.create_line(x0 * s + ox, y0 * s + oy, x1 * s + ox, y1 * s + oy, fill=color, width=width,
-                               capstyle="round", joinstyle="round")
+            painter.setPen(pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawLine(QPointF(x0, y0), QPointF(x1, y1))
         elif kind == "poly":
             _, points, closed = op
-            flat = [value * s + (ox if index % 2 == 0 else oy)
-                    for index, value in enumerate(value for point in points for value in point)]
+            path = QPainterPath(QPointF(*points[0]))
+            for point in points[1:]:
+                path.lineTo(QPointF(*point))
             if closed:
-                flat += [points[0][0] * s + ox, points[0][1] * s + oy]
-            canvas.create_line(*flat, fill=color, width=width, capstyle="round", joinstyle="round")
+                path.closeSubpath()
+            painter.setPen(pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawPath(path)
         elif kind == "fill":
             _, points, tint = op
-            flat = [value * s + (ox if index % 2 == 0 else oy)
-                    for index, value in enumerate(value for point in points for value in point)]
-            fill = blend_color(color, "#ffffff", tint) if tint else color
-            canvas.create_polygon(*flat, fill=fill, outline=fill)
+            fill = QColor(blend_color(color, "#ffffff", tint) if tint else color)
+            path = QPainterPath(QPointF(*points[0]))
+            for point in points[1:]:
+                path.lineTo(QPointF(*point))
+            path.closeSubpath()
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(fill)
+            painter.drawPath(path)
         elif kind == "ring":
             _, cx, cy, r = op
-            canvas.create_oval((cx - r) * s + ox, (cy - r) * s + oy, (cx + r) * s + ox, (cy + r) * s + oy,
-                               outline=color, width=width)
+            painter.setPen(pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawEllipse(QPointF(cx, cy), r, r)
         elif kind == "dot":
             _, cx, cy, r = op
-            canvas.create_oval((cx - r) * s + ox, (cy - r) * s + oy, (cx + r) * s + ox, (cy + r) * s + oy,
-                               fill=color, outline="")
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(color))
+            painter.drawEllipse(QPointF(cx, cy), r, r)
         else:
             _, cx, cy, r, a0, a1 = op
-            # Tk 的弧度方向与图标坐标相反，使用原生圆弧避免短折线在小图标上出现锯齿。
-            canvas.create_arc((cx - r) * s + ox, (cy - r) * s + oy, (cx + r) * s + ox, (cy + r) * s + oy,
-                              start=-a0, extent=a0 - a1, outline=color, width=width, style="arc")
+            # 图标角度按屏幕顺时针测量；Qt 以逆时针为正，因此取反起始角与扫过角。
+            rect = QRectF(cx - r, cy - r, 2 * r, 2 * r)
+            path = QPainterPath()
+            path.arcMoveTo(rect, -a0)
+            path.arcTo(rect, -a0, a0 - a1)
+            painter.setPen(pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawPath(path)
 
 
-def _draw_cloud(canvas, s, color, direction):
+def _draw_cloud(painter, color, direction):
     dy = -3 if direction else 0
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(QColor(color))
     for cx, cy, r in ((6.3, 14.4 + dy, 4.8), (12, 9.3 + dy, 6.4), (17.7, 14.4 + dy, 4.8)):
-        canvas.create_oval((cx - r) * s, (cy - r) * s, (cx + r) * s, (cy + r) * s,
-                           fill=color, outline="")
-    canvas.create_rectangle(6.3 * s, (14.4 + dy) * s, 17.7 * s, (19.0 + dy) * s, fill=color, outline="")
+        painter.drawEllipse(QPointF(cx, cy), r, r)
+    painter.drawRect(QRectF(6.3, 14.4 + dy, 11.4, 4.6))
     if direction == "up":
-        canvas.create_rectangle(10.8 * s, 18 * s, 13.2 * s, 21.5 * s, fill=color, outline="")
-        canvas.create_polygon(12 * s, 15.5 * s, 9.3 * s, 18.5 * s, 14.7 * s, 18.5 * s, fill=color, outline="")
+        painter.drawRect(QRectF(10.8, 18, 2.4, 3.5))
+        painter.drawPolygon([QPointF(12, 15.5), QPointF(9.3, 18.5), QPointF(14.7, 18.5)])
     elif direction == "down":
-        canvas.create_rectangle(10.8 * s, 15 * s, 13.2 * s, 18.5 * s, fill=color, outline="")
-        canvas.create_polygon(12 * s, 21.5 * s, 9.3 * s, 18.5 * s, 14.7 * s, 18.5 * s, fill=color, outline="")
+        painter.drawRect(QRectF(10.8, 15, 2.4, 3.5))
+        painter.drawPolygon([QPointF(12, 21.5), QPointF(9.3, 18.5), QPointF(14.7, 18.5)])
 
 
 def _gear_outline(teeth=8, outer=10.7, root=8.0):
@@ -259,160 +239,195 @@ def _gear_outline(teeth=8, outer=10.7, root=8.0):
     return points
 
 
-def _paint_icon(canvas, size, kind, color, direction=None, halo=None):
-    canvas.delete("all")
+def draw_icon(painter, size, kind, color, direction=None, halo=None):
+    """在指定矩形内绘制图标；调用方已开启抗锯齿。"""
+    painter.save()
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    if kind == "circle":
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(color))
+        painter.drawEllipse(QRectF(0, 0, size, size))
+        painter.restore()
+        return
+    scale = size / 24
+    painter.scale(scale, scale)
     if kind == "cloud":
-        _draw_cloud(canvas, size / 24, color, direction)
+        _draw_cloud(painter, color, direction)
     elif kind == "gear":
-        scale = size / 24
         outline = _gear_outline()
-        flat = [value * scale for point in outline for value in point]
-        flat += [outline[0][0] * scale, outline[0][1] * scale]
-        width = max(1.0, _STROKE * 0.95 * scale)
-        canvas.create_line(*flat, fill=color, width=width, capstyle="round", joinstyle="round")
-        canvas.create_oval(8.2 * scale, 8.2 * scale, 15.8 * scale, 15.8 * scale,
-                           outline=color, width=width)
+        path = QPainterPath(QPointF(*outline[0]))
+        for point in outline[1:]:
+            path.lineTo(QPointF(*point))
+        path.closeSubpath()
+        pen = _make_pen(color, max(0.9, _STROKE * 0.95))
+        painter.setPen(pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawPath(path)
+        painter.drawEllipse(QPointF(12, 12), 3.8, 3.8)
     elif kind == "dot":
         # 选中项目的圆点外圈带一层浅色光晕。
-        scale = size / 24
-        canvas.create_oval(1.5 * scale, 1.5 * scale, 22.5 * scale, 22.5 * scale,
-                           fill=halo or "#ece8fb", outline="")
-        canvas.create_oval(6 * scale, 6 * scale, 18 * scale, 18 * scale, fill=color, outline="")
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(halo or "#ece8fb"))
+        painter.drawEllipse(QPointF(12, 12), 10.5, 10.5)
+        painter.setBrush(QColor(color))
+        painter.drawEllipse(QPointF(12, 12), 6, 6)
     else:
-        _draw_path(canvas, _ICONS[kind], size / 24, color)
+        _stroke_ops(painter, _ICONS[kind], color, _STROKE)
+    painter.restore()
 
 
-def vector_icon(parent, size, *, background, kind, color, edge=None, direction=None, halo=None):
-    """共用矢量路径，Mac 按实际显示分辨率绘制，点击与焦点继续由 Tk 处理。"""
-    canvas = IconCanvas(parent, width=size, height=size, background=background,
-                       highlightthickness=0, takefocus=False)
-    _paint_icon(canvas, size, kind, color, direction, halo)
-    return canvas
+def icon_pixmap(size, kind, color, *, direction=None, halo=None, dpr=2.0):
+    """生成指定设备像素比的图标位图，保证 Retina 与系统缩放都清晰。"""
+    pixels = max(1, round(size * dpr))
+    pixmap = QPixmap(pixels, pixels)
+    pixmap.setDevicePixelRatio(dpr)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pixmap)
+    draw_icon(painter, size, kind, color, direction, halo)
+    painter.end()
+    return pixmap
 
 
-class ButtonIcon:
-    """透明占位图让 ttk 正常排版「图标+文字」，再在占位处叠矢量图标，左对齐和居中都准确。"""
+@lru_cache(maxsize=256)
+def vector_icon(kind, size, color, *, active_color=None, disabled_color=None,
+                direction=None, halo=None):
+    """缓存 QIcon，按普通、悬停与禁用状态提供对应颜色。"""
+    icon = QIcon()
+    normal = icon_pixmap(size, kind, color, direction=direction, halo=halo)
+    icon.addPixmap(normal, QIcon.Mode.Normal, QIcon.State.Off)
+    icon.addPixmap(icon_pixmap(size, kind, active_color or color, direction=direction, halo=halo),
+                   QIcon.Mode.Active, QIcon.State.Off)
+    icon.addPixmap(icon_pixmap(size, kind, active_color or color, direction=direction, halo=halo),
+                   QIcon.Mode.Selected, QIcon.State.Off)
+    icon.addPixmap(icon_pixmap(size, kind, disabled_color or color, direction=direction, halo=halo),
+                   QIcon.Mode.Disabled, QIcon.State.Off)
+    return icon
 
-    def __init__(self, button, kind, *, size, color, font, bg, hover_bg,
-                 gap=7, direction=None, padx=10, anchor="center", halo=None, offset_y=0, min_text_width=0):
-        self.button, self.kind, self.size = button, kind, size
-        self.offset_y = offset_y
-        self.min_text_width = min_text_width
-        self.color, self.font, self.gap, self.direction = color, font, gap, direction
-        self.bg, self.hover_bg, self.padx, self.anchor = bg, hover_bg, padx, anchor
-        self.halo = halo
-        self.left = padx
-        # 全透明占位图只占宽度参与布局，高度不超过文字行高，避免放大图标撑高按钮。
-        spacer_height = max(1, min(size, font.metrics("linespace")))
-        self.spacer = tk.PhotoImage(master=button, width=size + gap, height=spacer_height)
-        button.configure(image=self.spacer, compound="left")
-        self.canvas = IconCanvas(button, width=size, height=size, background=bg,
-                                highlightthickness=0, takefocus=False)
-        self.canvas.bind("<Button-1>", lambda event: button.invoke())
-        button.bind("<Configure>", lambda event: self.layout(), add="+")
-        button.bind("<Enter>", lambda event: self.paint_background(True), add="+")
-        button.bind("<Leave>", lambda event: self.paint_background(False, force=True), add="+")
-        _paint_icon(self.canvas, size, kind, color, direction, halo)
-        self.layout()
 
-    def paint_background(self, hover, *, force=False):
-        """图标底色跟随按钮当前状态；渐变按钮按图标所在位置取色，不留色块。
+class IconWidget(QWidget):
+    """独立显示的小图标，支持点击、焦点描边和悬停变色。"""
 
-        在行上切换选中态或刷新列表时鼠标可能仍停在按钮内，不会再收到 Enter 事件，
-        因此非强制离开时以按钮实际的 active 状态为准，避免图标与行底色错开。
-        """
-        if not hover and not force:
-            hover = self._button_active()
-        color = self.hover_bg if hover else self.bg
-        self.canvas.delete("background")
-        if isinstance(color, tuple):
-            height = max(self.size, self.button.winfo_height())
-            top = (height - self.size) // 2 + self.offset_y
-            for row in range(self.size):
-                shade = blend_color(*color, (top + row) / (height - 1))
-                self.canvas.create_rectangle(0, row, self.size, row + 1, fill=shade, outline="", tags="background")
-            self.canvas.tag_lower("background")
-        else:
-            self.canvas.configure(background=color)
+    clicked = Signal()
 
-    def _button_active(self):
-        try:
-            return bool(self.button.instate(["active"]))
-        except (AttributeError, tk.TclError):
-            return False
+    def __init__(self, size, kind, color, *, background=None, direction=None, halo=None,
+                 parent=None, hover_color=None, focusable=False, focus_color="#6556ee",
+                 cursor=None):
+        super().__init__(parent)
+        self._size = int(round(size))
+        self.setFixedSize(self._size, self._size)
+        self.kind, self.color, self.background = kind, color, background
+        self.direction, self.halo = direction, halo
+        self.hover_color = hover_color
+        self.focus_color = focus_color
+        self._hovered = False
+        if cursor is not None:
+            self.setCursor(cursor)
+        if hover_color is not None:
+            self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        if focusable:
+            self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
 
-    def layout(self):
-        width, height = self.button.winfo_width(), self.button.winfo_height()
-        if width <= 1:
-            return
-        if self.anchor == "w":
-            # 左对齐按钮：占位图紧贴左内边距。
-            left = self.padx
-        else:
-            # 居中按钮：占位图和文字作为一组一起居中；ttk 在图标与文字之间固定留 4 像素。
-            # 操作按钮按两种项目中较宽的文案定位，避免切换时图标横跳。
-            text_width = max(self.min_text_width, self.font.measure(self.button.cget("text")))
-            content = width - 2 * self.padx
-            left = self.padx + max(0, (content - (self.size + self.gap + text_width + 4)) // 2)
-        self.left = left
-        self.canvas.place(x=left, y=max(0, (height - self.size) // 2 + self.offset_y))
-        self.paint_background(False)
-
-    def set_color(self, color):
-        if color == self.color:
-            return
-        self.color = color
-        _paint_icon(self.canvas, self.size, self.kind, color, self.direction, self.halo)
-        self.paint_background(False)
-        self.canvas.refresh_native()
-
-    def set_background(self, bg, hover_bg=None):
-        """禁用或恢复按钮时同步图标底色，避免灰底上残留彩色方块；底色未变化时不重绘。"""
-        hover_bg = hover_bg or bg
-        if bg == self.bg and hover_bg == self.hover_bg:
-            return
-        self.bg = bg
-        self.hover_bg = hover_bg
-        self.paint_background(False)
-        self.canvas.refresh_native()
-
-    def set_icon(self, kind):
+    def set_kind(self, kind, color=None):
         self.kind = kind
-        _paint_icon(self.canvas, self.size, kind, self.color, self.direction, self.halo)
-        self.paint_background(False)
-        self.canvas.refresh_native()
-
-    def update_style(self, *, kind=None, size=None, color=None, font=None, bg=None, hover_bg=None,
-                     padx=None, gap=None, anchor=None, halo=None):
-        """原地更新图标样式与尺寸，供列表选中项切换，避免销毁重建整行导致闪烁。"""
-        if kind is not None:
-            self.kind = kind
-        if size is not None:
-            self.size = size
         if color is not None:
             self.color = color
-        if font is not None:
-            self.font = font
-        if bg is not None:
-            self.bg = bg
-        if hover_bg is not None:
-            self.hover_bg = hover_bg
-        if padx is not None:
-            self.padx = padx
-        if gap is not None:
-            self.gap = gap
-        if anchor is not None:
-            self.anchor = anchor
-        if halo is not None:
-            self.halo = halo
-        spacer_width = self.size + self.gap
-        spacer_height = max(1, min(self.size, self.font.metrics("linespace")))
-        if (int(self.spacer.cget("width")), int(self.spacer.cget("height"))) != (spacer_width, spacer_height):
-            self.spacer = tk.PhotoImage(master=self.button, width=spacer_width, height=spacer_height)
-            self.button.configure(image=self.spacer)
-        if int(self.canvas.cget("width")) != self.size or int(self.canvas.cget("height")) != self.size:
-            self.canvas.configure(width=self.size, height=self.size)
-        _paint_icon(self.canvas, self.size, self.kind, self.color, self.direction, self.halo)
-        self.layout()
-        # 选中态切换时立即重绘图标路径，避免图标颜色滞后于行状态。
-        self.canvas.refresh_native()
+        self.update()
+
+    def set_color(self, color):
+        if color != self.color:
+            self.color = color
+            self.update()
+
+    def set_background(self, background):
+        if background != self.background:
+            self.background = background
+            self.update()
+
+    def enterEvent(self, event):
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            if self.focusPolicy() != Qt.FocusPolicy.NoFocus:
+                self.setFocus(Qt.FocusReason.MouseFocusReason)
+            self.clicked.emit()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def keyPressEvent(self, event):
+        if self.focusPolicy() != Qt.FocusPolicy.NoFocus and event.key() in (
+            Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space,
+        ):
+            self.clicked.emit()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        if self.background:
+            painter.fillRect(self.rect(), QColor(self.background))
+        color = self.hover_color if self._hovered and self.hover_color else self.color
+        draw_icon(painter, self._size, self.kind, color, self.direction, self.halo)
+        if self.focusPolicy() != Qt.FocusPolicy.NoFocus and self.hasFocus():
+            painter.setPen(QPen(QColor(self.focus_color), 1.4))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawRoundedRect(QRectF(0.7, 0.7, self.width() - 1.4, self.height() - 1.4), 4, 4)
+        painter.end()
+
+
+class BrandLogo(QWidget):
+    """品牌标志：渐变圆角底板、双向同步箭头与代码括号，全部矢量绘制。"""
+
+    def __init__(self, size=29, *, background="#f4f1fb", start="#887afb", end="#4943bb", parent=None):
+        super().__init__(parent)
+        self._size = size
+        self.background = background
+        self.brand_colors = (start, end)
+        self.setFixedSize(size, size)
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        if self.background:
+            painter.fillRect(self.rect(), QColor(self.background))
+        painter.setPen(Qt.PenStyle.NoPen)
+        gradient = QLinearGradient(0, 0, self._size, self._size)
+        gradient.setColorAt(0.0, QColor(self.brand_colors[0]))
+        gradient.setColorAt(1.0, QColor(self.brand_colors[1]))
+        painter.setBrush(gradient)
+        radius = self._size * 0.24
+        painter.drawRoundedRect(QRectF(0, 0, self._size, self._size), radius, radius)
+
+        unit = self._size / 30
+        painter.translate(self._size / 2, self._size / 2)
+        painter.scale(unit, unit)
+        painter.translate(-15, -15)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        for start in (22, 202):
+            rect = QRectF(5, 5, 20, 20)
+            path = QPainterPath()
+            path.arcMoveTo(rect, start)
+            path.arcTo(rect, start, 152)
+            painter.setPen(_make_pen("#ffffff", 1.7))
+            painter.drawPath(path)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor("#ffffff"))
+        for points in ((20, 11, 25, 13, 25, 8), (5, 17, 10, 19, 5, 22)):
+            painter.drawPolygon([QPointF(points[0], points[1]), QPointF(points[2], points[3]),
+                                 QPointF(points[4], points[5])])
+        painter.setPen(_make_pen("#dedbff", 1.2))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        for points in ((13, 13, 10, 15, 13, 17), (17, 13, 20, 15, 17, 17)):
+            painter.drawPolyline([QPointF(points[0], points[1]), QPointF(points[2], points[3]),
+                                  QPointF(points[4], points[5])])
+        painter.end()

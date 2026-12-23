@@ -1,4 +1,4 @@
-// macOS 原生启动器：用当前 SDK 链接，把 Python/Tk 嵌进同一进程。
+// macOS 原生启动器：用当前 SDK 链接，把 Python 嵌进本进程，界面运行库由 vendor/macos 提供。
 // macOS 只给新 SDK 构建的程序新版窗口外观（macOS 27 的新红绿灯），
 // 直接 exec 解释器会让主程序变成 SDK 15 的 Python，窗口退回旧样式。
 
@@ -113,38 +113,8 @@ static int embeddable_library(const char *prefix, char *out, size_t size) {
     return 0;
 }
 
-static int tkinter_module_exists(const char *prefix) {
-    char pattern[PATH_MAX];
-    snprintf(pattern, sizeof pattern, "%s/lib/python3.*/lib-dynload/_tkinter*.so", prefix);
-    glob_t matches;
-    if (glob(pattern, 0, NULL, &matches) != 0) {
-        return 0;
-    }
-    int found = matches.gl_pathc > 0;
-    globfree(&matches);
-    return found;
-}
-
-static void export_tk_paths(const char *prefix) {
-    static const char *const tcl_dirs[] = {"lib/tcl9.0", "lib/tcl8.6"};
-    static const char *const tk_dirs[] = {"lib/tk9.0", "lib/tk8.6"};
-    char path[PATH_MAX];
-    for (size_t index = 0; index < sizeof tcl_dirs / sizeof tcl_dirs[0]; index++) {
-        snprintf(path, sizeof path, "%s/%s/init.tcl", prefix, tcl_dirs[index]);
-        if (access(path, R_OK) == 0) {
-            snprintf(path, sizeof path, "%s/%s", prefix, tcl_dirs[index]);
-            setenv("TCL_LIBRARY", path, 1);
-            break;
-        }
-    }
-    for (size_t index = 0; index < sizeof tk_dirs / sizeof tk_dirs[0]; index++) {
-        snprintf(path, sizeof path, "%s/%s/tk.tcl", prefix, tk_dirs[index]);
-        if (access(path, R_OK) == 0) {
-            snprintf(path, sizeof path, "%s/%s", prefix, tk_dirs[index]);
-            setenv("TK_LIBRARY", path, 1);
-            break;
-        }
-    }
+static void clear_embedded_environment(void) {
+    unsetenv("PYTHONHOME");
 }
 
 static const char *BOOTSTRAP =
@@ -170,9 +140,6 @@ static int run_embedded(const Interpreter *item, const char *entry, const char *
     if (!embeddable_library(item->prefix, library, sizeof library)) {
         return 0;
     }
-    if (!tkinter_module_exists(item->prefix)) {
-        return 0;
-    }
     // 独立构建需要 PYTHONHOME 指回自身前缀；框架构建由框架路径自行定位标准库。
     char libpython[PATH_MAX];
     snprintf(libpython, sizeof libpython, "%s/lib/", item->prefix);
@@ -181,9 +148,6 @@ static int run_embedded(const Interpreter *item, const char *entry, const char *
     } else {
         unsetenv("PYTHONHOME");
     }
-    unsetenv("TCL_LIBRARY");
-    unsetenv("TK_LIBRARY");
-    export_tk_paths(item->prefix);
     void *handle = dlopen(library, RTLD_NOW | RTLD_GLOBAL);
     if (handle == NULL) {
         return 0;
@@ -200,8 +164,8 @@ static int run_embedded(const Interpreter *item, const char *entry, const char *
     setenv("ZF_TOOL_DIR", tool_dir, 1);
     setenv("ZF_PYTHON", item->bin, 1);
     initialize();
-    if (run("import sys, tkinter\n"
-            "assert sys.version_info >= (3, 9) and tkinter.TkVersion >= 8.6\n") != 0) {
+    // 界面运行库由程序文件夹内的 vendor/macos 提供，这里只要求 Python 3.9+。
+    if (run("import sys\nassert sys.version_info >= (3, 9)\n") != 0) {
         // 已经初始化过的解释器不再尝试重新初始化，交给后续的回退分支。
         finalize();
         return -1;
@@ -211,12 +175,12 @@ static int run_embedded(const Interpreter *item, const char *entry, const char *
     return 1;
 }
 
-// 退回直接运行解释器前先确认 Tk 可用，避免选中缺少 python-tk 的安装后白屏退出。
-static int interpreter_has_tk(const char *bin) {
+// 退回直接运行解释器前先确认版本可用，避免选到过旧的安装。
+static int interpreter_supported(const char *bin) {
     pid_t child = fork();
     if (child == 0) {
         execl(bin, bin, "-B", "-c",
-              "import tkinter; raise SystemExit(0 if tkinter.TkVersion >= 8.6 else 1)",
+              "import sys; raise SystemExit(0 if sys.version_info >= (3, 9) else 1)",
               (char *)NULL);
         _exit(127);
     }
@@ -251,6 +215,11 @@ int main(int argc, char **argv) {
         }
     } else {
         snprintf(entry, sizeof entry, "%s/sync_app.py", tool_dir);
+    }
+    char runtime[PATH_MAX];
+    snprintf(runtime, sizeof runtime, "%s/vendor/macos/PySide6/__init__.py", tool_dir);
+    if (access(runtime, R_OK) != 0) {
+        fail("未找到界面运行库。请保留完整的程序文件夹（包含 vendor 目录）后重新打开。");
     }
     if (access(entry, R_OK) != 0) {
         fail("未找到工具文件。请保留完整的程序文件夹后重新打开。");
@@ -291,15 +260,12 @@ int main(int argc, char **argv) {
         }
     }
     // 嵌入失败时环境改由解释器自行定位，清掉前面试探留下的路径变量。
-    unsetenv("PYTHONHOME");
-    unsetenv("TCL_LIBRARY");
-    unsetenv("TK_LIBRARY");
+    clear_embedded_environment();
     for (int index = 0; index < count; index++) {
-        if (interpreter_has_tk(candidates[index].bin)) {
+        if (interpreter_supported(candidates[index].bin)) {
             run_with_interpreter(&candidates[index], entry);
         }
     }
-    fail("未找到带 Tk 8.6 或更新版本的 Python。请安装包含 Tcl/Tk 的 Python 3.9 "
-         "或更高版本后重试。");
+    fail("未找到可用的 Python 3.9 或更高版本。请安装 Python 后重试。");
     return 1;
 }

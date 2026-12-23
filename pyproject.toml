@@ -5,9 +5,10 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "zfile-sync"
 version = "0.1.0"
-description = "Mac 与 Windows 共用的 ZFile 代码同步桌面工具"
+description = "Mac 与 Windows 共用、随文件夹携带 PySide6 运行库的 ZFile 代码同步桌面工具"
 readme = "README.md"
 requires-python = ">=3.9"
+# 界面运行库从 vendor/ 按平台加载，不通过 pip 安装依赖。
 dependencies = []
 
 [tool.setuptools]

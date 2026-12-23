@@ -12,10 +12,10 @@
 
 ## 项目和代码入口
 
-- 技术栈：Python 3.9+、Tkinter、系统 Git，Python 运行代码仅使用标准库；Windows 原生启动器只调用系统 Win32 API。
+- 技术栈：Python 3.9+、随文件夹分发的 PySide6 6.10.1（`vendor/macos`、`vendor/windows`，由 `zfile_sync/ui/runtime.py` 接入）、系统 Git；非界面代码仅使用标准库；Windows 原生启动器只调用系统 Win32 API。
 - Mac 和 Windows 使用根目录同一套 `.py` 源码。Mac 通过 `.app` 启动，本机旧 `.command` 文件是指向该应用的 Finder 快捷方式，不是 Shell 脚本；Windows 默认双击 `ZFile 代码同步.exe`，`Start Git Sync.cmd` 仅作诊断备用。Mac 命令行备用脚本为 `Start Git Sync.sh`。
-- Windows EXE 源码为 `windows_launcher.c`，仅修改原生启动器时使用 `build_windows_launcher.py` 和 Zig 重建。Mac 启动器源码为 `mac_launcher.c`，仅修改它时用 `build_macos_launcher.py` 和系统 clang（macOS 26+ SDK）重建；它把 Python/Tk 嵌入本进程，窗口外观才随 macOS 版本更新。日常修改共用 Python 源码后只校验当前文件夹，不需要编译器；Windows 专用运行文件列在 `build_packages.py` 的 `WINDOWS_FILES` 中。
-- 运行实现集中在 `zfile_sync/` 包内，按层划分：`core`（异常、常量、数据模型、连接与项目名规则、设置校验、摘要、工程与配置路径）、`infra`（Git 子进程、ZFile 客户端、系统凭据库）、`transfer`（bundle 与普通文件夹的打包传输及共用远端辅助）、`services`（设置存储、仓库探测、同步编排、后台进程入口与窗口侧管理、事件协议）、`ui`（原生绘制、画布、图元、图标、控件、调色板、分支浮层、设置弹窗、主窗口）。只允许上层依赖下层，`core` 不依赖其他层。
+- Windows EXE 源码为 `windows_launcher.c`，仅修改原生启动器时使用 `build_windows_launcher.py` 和 Zig 重建。Mac 启动器源码为 `mac_launcher.c`，仅修改它时用 `build_macos_launcher.py` 和系统 clang（macOS 26+ SDK）重建；它把 Python 嵌入本进程，窗口外观才随 macOS 版本更新。日常修改共用 Python 源码后只校验当前文件夹，不需要编译器；Windows 专用运行文件列在 `build_packages.py` 的 `WINDOWS_FILES` 中。
+- 运行实现集中在 `zfile_sync/` 包内，按层划分：`core`（异常、常量、数据模型、连接与项目名规则、设置校验、摘要、工程与配置路径）、`infra`（Git 子进程、ZFile 客户端、系统凭据库）、`transfer`（bundle 与普通文件夹的打包传输及共用远端辅助）、`services`（设置存储、仓库探测、同步编排、后台进程入口与窗口侧管理、事件协议）、`ui`（vendor 运行库接入、Qt 主窗口、矢量图标与自绘控件、调色板、分支浮层、设置弹窗、macOS 窗口外观）。只允许上层依赖下层，`core` 不依赖其他层。
 - 根目录 `sync_app.py`、`upload.py`、`import.py` 只是启动入口。两个原生启动器和诊断脚本按根目录 `sync_app.py` 定位程序，不要把实现搬回根目录，也不要改入口文件名。
 - 新增或移动包内模块时同步更新 `build_packages.py` 的 `PACKAGE_FILES`；检查脚本会拒绝未登记的包内文件和平铺旧模块。
 - 后台同步子进程按 `zfile_sync/services/worker.py` 启动（窗口侧进程管理在 `services/worker_process.py`，事件名常量在 `services/protocol.py`），并通过 `PYTHONPATH` 指向工程根目录；窗口事件协议保持不变。
@@ -54,11 +54,12 @@
 
 - 搜索优先用 `rg`；手工修改优先使用补丁，保持变更范围清晰。
 - 新增运行模块时，同时更新 `build_packages.py` 的显式文件清单和开发说明。
-- 不主动新增第三方依赖；新窗口组件继续使用现有 Tkinter 体系。
+- 不主动新增第三方依赖；界面固定使用随文件夹分发的 PySide6（`vendor/` 下的精简 `PySide6-Essentials` 与 `shiboken6`），新窗口组件沿用现有 Qt 控件与 QPainter 自绘体系，不通过 pip 在目标电脑安装界面库。
+- 更新或精简 `vendor/` 运行库时同步更新 `build_packages.py` 的 `VENDOR_FILES` 与开发说明。`vendor/` 运行时随文件夹整体复制但不进入 Git（`.gitignore` 已忽略），重新生成方法见开发说明。
 - 修改后用 `code-comment-style` 的原则检查公共方法、关键副作用和非显然条件，注释默认中文。
 - 未明确要求时不新增测试文件；按风险做语法检查、临时目录自检或本机运行检查。
-- 界面改动检查焦点、长名称、空列表、失效仓库、最小窗口及按钮忙碌状态。
-- 共用文件夹只保存工具源码、启动入口、资源和开发说明，不混入业务仓库、`.env`、本机配置、密码或 token 缓存。
+- 界面改动检查焦点、长名称、空列表、失效仓库、最小窗口及按钮忙碌状态；确认文字、圆角、图标在 Retina 与系统缩放下保持清晰。
+- 共用文件夹只保存工具源码、启动入口、资源、界面运行库和开发说明，不混入业务仓库、`.env`、本机配置、密码或 token 缓存。
 - 交付前校验共用文件夹、两个系统的启动入口、复制移动后的源码定位及 Mac 执行权限，不生成新的分系统运行副本。
 - 同步维护 `README.md`、使用说明、开发说明和 `CHANGELOG.md` 中受影响的内容。
 - 报告实际验证结果；未在 Windows 实机或真实 ZFile 上运行时，明确注明范围。

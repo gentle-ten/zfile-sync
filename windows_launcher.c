@@ -96,13 +96,13 @@ static BOOL run_python(const WCHAR *executable, const WCHAR *arguments,
 }
 
 /*
- * 先验证版本和 Tkinter，避免找到旧版 Python 后静默退出；检查不创建窗口或读取配置。
+ * 先验证版本，避免找到旧版 Python 后静默退出；检查不创建窗口或读取配置。
  */
 static BOOL try_python(const WCHAR *path, BOOL use_launcher, const WCHAR *directory,
                        PythonCommand *selected) {
     const WCHAR *check = use_launcher
-        ? L"-3 -B -c \"import sys, tkinter; sys.exit(sys.version_info < (3, 9))\""
-        : L"-B -c \"import sys, tkinter; sys.exit(sys.version_info < (3, 9))\"";
+        ? L"-3 -B -c \"import sys; sys.exit(sys.version_info < (3, 9))\""
+        : L"-B -c \"import sys; sys.exit(sys.version_info < (3, 9))\"";
     DWORD exit_code;
     if (!file_exists(path) || !run_python(path, check, directory, &exit_code) || exit_code != 0) {
         return FALSE;
@@ -196,12 +196,17 @@ static int launch_app(void) {
     directory[separator] = L'\0';
     static WCHAR script[PATH_CAPACITY];
     if (!join_path(script, directory, L"sync_app.py") || !file_exists(script)) {
-        show_error(L"没有找到程序文件。请完整解压 Windows 发布包，保持 EXE、assets 和所有 .py 文件在同一文件夹。");
+        show_error(L"没有找到程序文件。请完整解压 Windows 发布包，保持 EXE、assets、vendor 和所有 .py 文件在同一文件夹。");
+        return 1;
+    }
+    static WCHAR runtime[PATH_CAPACITY];
+    if (!join_path(runtime, directory, L"vendor\\windows\\PySide6\\__init__.py") || !file_exists(runtime)) {
+        show_error(L"没有找到界面运行库。请保留完整的程序文件夹（包含 vendor 目录）后重新打开。");
         return 1;
     }
     static PythonCommand python;
     if (!find_python(directory, &python)) {
-        show_error(L"未找到可用的 Python 3.9 或更高版本（需要包含 Tkinter）。\n\n请安装或修复 Python 后重试；也可双击 Start Git Sync.cmd 查看诊断信息。");
+        show_error(L"未找到可用的 Python 3.9 或更高版本。\n\n请安装 Python 3.9+ 后重试；也可双击 Start Git Sync.cmd 查看诊断信息。");
         return 1;
     }
     DWORD exit_code;
