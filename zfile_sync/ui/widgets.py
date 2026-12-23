@@ -273,8 +273,12 @@ def button_style(style, master, name, *, fill, border, foreground, hover, canvas
     images = [_rounded_image(master, face, edge, canvas_background, image_height, radius, shades)
               for (face, edge), shades in zip(colors, (gradient, None, active, active, gradient))]
     element = name.replace(".", "_") + ".surface"
+    # 快速核对项目时仍是原生禁用态，短暂保留底色以免主操作区闪灰。
+    checking = [("disabled", "alternate", images[0])] if name in (
+        "Primary.TButton", "Pull.TButton", "Branch.TButton",
+    ) else []
     style.element_create(
-        element, "image", images[0], ("disabled", images[1]), ("pressed", images[2]),
+        element, "image", images[0], *checking, ("disabled", images[1]), ("pressed", images[2]),
         ("focus", images[4]), ("active", images[3]), border=(radius, (image_height - 1) // 2),
         padding=(8, 1) if name == "Side.TButton" else 8, sticky="nsew",
     )
@@ -286,7 +290,8 @@ def button_style(style, master, name, *, fill, border, foreground, hover, canvas
     if font is not None:
         options["font"] = font
     style.configure(name, **options)
-    style.map(name, foreground=[("disabled", disabled_foreground), ("!disabled", foreground)])
+    checking_fg = [("disabled", "alternate", foreground)] if checking else []
+    style.map(name, foreground=[*checking_fg, ("disabled", disabled_foreground), ("!disabled", foreground)])
     # PhotoImage 没有 Python 引用时会被 Tk 回收，调用方必须保存到窗口生命周期结束。
     return images
 
@@ -511,16 +516,16 @@ class ProjectList(ttk.Frame):
             (item[0], item[1], item[2] if len(item) > 2 else self.icon_kind)
             for item in rows
         ]
-        if normalized == self._entries and statuses == self._statuses:
-            # 仅选中项变化时只替换受影响的行，未变化的行不销毁重绘。
+        names_and_paths = [item[:2] for item in normalized]
+        if self._entries is not None and self.rows == names_and_paths and statuses == self._statuses:
+            # 只重测字重或图标变化的行。后台发现目录类型改变时也保留键盘焦点。
             self.selected = selected
             for index, entry in enumerate(normalized):
                 chosen = entry[1] == selected
-                if chosen != self._chosen[index]:
+                if chosen != self._chosen[index] or entry != self._entries[index]:
                     self._update_row(index, entry, chosen)
                     self._chosen[index] = chosen
-            self.rows = [(name, path) for name, path, _ in normalized]
-            self.fit_names()
+            self._entries = normalized
             self.after_idle(self.ensure_selected_visible)
             return
         for button in self.buttons:
@@ -534,7 +539,7 @@ class ProjectList(ttk.Frame):
             button, icon = self._create_row(index, entry, self._chosen[index], statuses)
             self.buttons.append(button)
             self.icons.append(icon)
-        self.rows = [(name, path) for name, path, _ in normalized]
+        self.rows = names_and_paths
         if self.canvas.winfo_width() > 1:
             self.fit_names()
         self.after_idle(self.fit_names)
@@ -597,10 +602,14 @@ class ProjectList(ttk.Frame):
             kind, size, padx = row_icon, self.icon_size, self.icon_padx
         button = self.buttons[index]
         button.configure(style="SelectedProject.TButton" if chosen else "Project.TButton")
+        typeface = self.selected_typeface if chosen else self.typeface
+        label = ellipsize(entry[0], typeface, max(20, self.canvas.winfo_width() - self.text_reserve))
+        if button.cget("text") != label:
+            button.configure(text=label)
         self.icons[index].update_style(
             kind=kind, size=size, padx=padx,
             color=self.selected_icon_color if chosen else self.icon_color,
-            font=self.selected_typeface if chosen else self.typeface,
+            font=typeface,
             bg=row_fill, hover_bg=row_hover,
             gap=self.icon_gap - (size - self.icon_size),
         )

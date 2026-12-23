@@ -63,3 +63,15 @@ def inspect_repository(directory):
     if result.returncode:
         raise SyncError("当前分支还没有提交。请先提交代码，或选择已有提交的项目。")
     return repository, ref.removeprefix("refs/heads/")
+
+
+def inspect_project(path, kind):
+    """只读检查保存的目录。路径不可读时保留原类型，Git 检查失败也不能退回 ZIP。"""
+    try:
+        _, kind = detect_project(path, saved=True)
+        if kind == KIND_GIT:
+            _, branch = inspect_repository(path)
+            return kind, branch, ""
+        return kind, "", ""
+    except (SyncError, OSError, ValueError, RuntimeError) as error:
+        return kind, "", str(error) or "无法检查项目目录。"

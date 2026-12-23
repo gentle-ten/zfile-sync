@@ -290,7 +290,7 @@ def show_settings(app, project=None, *, focus_field=None):
             else:
                 candidate = replace(app.settings, default=custom)
 
-            app.settings_store.save(candidate)
+            app.save_settings(candidate)
         except (SyncError, OSError, ValueError) as error:
             error_text.set(str(error))
             resize_dialog()

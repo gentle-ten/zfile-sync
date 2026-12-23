@@ -4,12 +4,13 @@ import sys
 import tkinter as tk
 import webbrowser
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from queue import Empty, Queue
 from time import perf_counter
-from tkinter import filedialog, font, ttk
+from tkinter import filedialog, font, messagebox, ttk
 from urllib.parse import quote, urlsplit
 
 sys.dont_write_bytecode = True
@@ -23,7 +24,7 @@ from zfile_sync.infra.credentials import CredentialStore
 from zfile_sync.services.protocol import (
     EVENT_DONE, EVENT_ERROR, EVENT_PROGRESS, EVENT_STOPPED, EVENT_STOP_ERROR,
 )
-from zfile_sync.services.repository import detect_project, inspect_repository, require_repository_root
+from zfile_sync.services.repository import detect_project, inspect_project, require_repository_root
 from zfile_sync.services.settings_store import SettingsStore
 from zfile_sync.services.worker_process import SyncWorker
 from zfile_sync.ui.branch_menu import BranchMenu
@@ -55,6 +56,13 @@ class SyncApp:
         self.kind = KIND_GIT
         # 项目可用（仓库或文件夹有效）时才允许上传／拉取。
         self.target_ready = False
+        # 只跟踪最新一次检查，旧任务即使晚返回也不能改写当前项目。
+        self._probes = ThreadPoolExecutor(max_workers=2, thread_name_prefix="project-check")
+        self._probe = None
+        self._probe_after = None
+        self._dim_after = None
+        self._branch_cache = {}
+        self._save_after = None
         self.events = Queue()
         self.worker = None
         self.stopping = False
@@ -89,14 +97,10 @@ class SyncApp:
         self.connection_summary = tk.StringVar(root)
         self.hint_text = tk.StringVar(root)
         self.copy_feedback_after = None
-        # 项目切换时挂起 Configure 重排，并在最后统一收敛布局，避免逐帧抖动。
-        self._layout_suspended = False
         # 记录上次渲染的状态胶囊与焦点指示，未变化时跳过重绘。
         self._status_view = None
         self._status_dot_color = None
         self._name_focusable = None
-        # 首次真实布局后记录的固定宽度与字体度量偏移，用于切换前预测控件宽度。
-        self._metrics = {}
         self.branch_menu = BranchMenu(self)
 
         root.title("ZFile 代码同步")
@@ -417,16 +421,18 @@ class SyncApp:
         toolbar = ttk.Frame(layout)
         toolbar.grid(row=0, column=0, sticky="ew")
         toolbar.columnconfigure(0, weight=1)
-        self.breadcrumb_label = ttk.Label(toolbar, textvariable=self.breadcrumb, foreground=MUTED,
+        self.breadcrumb_label = ttk.Label(toolbar, textvariable=self.breadcrumb, foreground=MUTED, width=1,
                                           font=self.crumb_font)
-        self.breadcrumb_label.grid(row=0, column=0, sticky="w", pady=(2, 0))
-        self.refresh_button = ttk.Button(toolbar, text="刷新仓库", style="Ghost.TButton",
-                                         command=self.refresh_project)
-        self.refresh_button.grid(row=0, column=1, sticky="e", padx=(0, 8))
+        self.breadcrumb_label.grid(row=0, column=0, sticky="ew", pady=(2, 0))
+        self.refresh_button = ttk.Button(toolbar, text="刷新文件夹", style="Ghost.TButton",
+                                         command=lambda: self.refresh_project(background=True))
+        self.refresh_button.grid(row=0, column=1, sticky="ew", padx=(0, 8))
         ButtonIcon(
             self.refresh_button, "refresh", size=14, color="#5a5d6e", font=self.tool_font,
-            bg=PANEL, hover_bg="#f5f6f9", gap=6, padx=10,
+            bg=PANEL, hover_bg="#f5f6f9", gap=6, padx=10, min_text_width=self.tool_font.measure("刷新文件夹"),
         )
+        toolbar.columnconfigure(1, minsize=self.refresh_button.winfo_reqwidth() + 8)
+        self.refresh_button.configure(text="刷新仓库")
         self.project_button = ttk.Button(
             toolbar, text="项目设置", style="Tool.TButton",
             command=lambda: self.show_settings(self.active_project(), focus_field="name"),
@@ -436,27 +442,28 @@ class SyncApp:
             self.project_button, "sliders", size=14, color="#5a5d6e", font=self.tool_font,
             bg=PANEL, hover_bg="#f5f6f9", gap=6, padx=10,
         )
-        self._bind_fit(toolbar, self.resize_heading)
+        self._bind_fit(self.breadcrumb_label, self.resize_heading)
 
         # 标题行整合分支胶囊与状态胶囊，消除孤立的分支行，保持视觉紧凑。
         self.heading = heading = tk.Frame(layout, background=BACKGROUND)
         heading.grid(row=1, column=0, sticky="ew", pady=(21, 0))
         heading.columnconfigure(0, weight=1)
-        self.title_label = ttk.Label(heading, textvariable=self.display_title, style="PageTitle.TLabel",
+        self.title_label = ttk.Label(heading, textvariable=self.display_title, style="PageTitle.TLabel", width=1,
                                      anchor="w")
-        self.title_label.grid(row=0, column=0, sticky="w")
-        self.heading_tools = tk.Frame(heading, background=BACKGROUND)
-        self._bind_fit(self.heading_tools, self.resize_heading)
-        self.heading_tools.grid(row=0, column=1, sticky="e", padx=(14, 0))
-        self.stop_button = ttk.Button(self.heading_tools, text="■  停止", style="Stop.TButton",
+        self.title_label.grid(row=0, column=0, sticky="ew", padx=(0, 14))
+        self._bind_fit(self.title_label, self.resize_heading)
+        # 分支的显隐只影响左侧可用宽度，右侧状态不参与重新打包。
+        self.stop_button = ttk.Button(heading, text="■  停止", style="Stop.TButton",
                                       command=self.stop)
-        self.stop_button.pack(side="left", padx=(0, 8))
-        self.stop_button.pack_forget()
+        self.stop_button.grid(row=0, column=1, padx=(0, 8))
+        self.stop_button.grid_remove()
         self.branch_button = ttk.Button(
-            self.heading_tools, textvariable=self.branch_display, width=0,
+            heading, textvariable=self.branch_display, width=0,
             style="Branch.TButton", command=self.choose_branch,
         )
-        self.branch_button.pack(side="left", padx=(0, 10))
+        self.branch_button.grid(row=0, column=2, padx=(0, 10))
+        # 文件夹没有分支按钮，仍保留同一行高，避免下面的卡片随之移动。
+        heading.rowconfigure(0, minsize=self.branch_button.winfo_reqheight())
         ButtonIcon(
             self.branch_button, "branch", size=14, color="#6f6690", font=self.nav_font,
             bg=PANEL, hover_bg="#f5f6f9", gap=7, padx=10, anchor="w",
@@ -471,26 +478,33 @@ class SyncApp:
         self.branch_button.bind(
             "<Leave>", lambda event: self.branch_chevron.configure(background=PANEL), add="+",
         )
-        attach_tooltip(self.branch_button, lambda: f"{self.branch_text.get()}\n点击切换本地分支",
-                       typeface=self.label_font)
+        attach_tooltip(
+            self.branch_button,
+            lambda: (f"{self.branch}\n点击切换本地分支" if self.branch
+                     else f"上次分支 {self.branch_text.get()}\n正在检查…"),
+            typeface=self.label_font,
+        )
         # 状态胶囊只放短状态，颜色区分就绪、进行中和失败；完整进度保留在同步日志中。
-        self.status_pill = RoundedPanel(self.heading_tools, background=BACKGROUND, fill=READY_FILL,
+        self.status_pill = RoundedPanel(heading, background=BACKGROUND, fill=READY_FILL,
                                         border=READY_BORDER, padding=(11, 5), radius=15)
-        self.status_pill.pack(side="left")
+        self.status_pill.grid(row=0, column=3, sticky="e")
         self.pill_row = tk.Frame(self.status_pill.content, background=READY_FILL)
         self.pill_row.pack()
         self.status_dot = IconCanvas(self.pill_row, width=8, height=8, background=READY_FILL,
                                     highlightthickness=0, takefocus=False)
-        self.status_dot.pack(side="left", padx=(0, 6))
+        self.status_dot.grid(row=0, column=0, padx=(0, 6))
         self.status_label = tk.Label(self.pill_row, textvariable=self.heading_status_text, background=READY_FILL,
                                      foreground=READY_TEXT, font=self.status_font)
-        self.status_label.pack(side="left")
+        self.status_label.grid(row=0, column=1, sticky="ew")
+        # 常规状态使用同一宽度，更长的错误和进度仍可自然扩展。
+        status_width = self.status_font.measure("文件夹已就绪") + self.status_label.winfo_reqwidth()
+        self.pill_row.columnconfigure(1, minsize=status_width)
         attach_tooltip(self.status_label, lambda: self.status_message, typeface=self.label_font)
         self.draw_status_dot(READY_DOT)
         self.meta_label = tk.Label(heading, background=BACKGROUND, foreground=MUTED, font=self.small_font,
                                    anchor="w", width=1)
         attach_tooltip(self.meta_label, self.meta_summary.get, typeface=self.label_font)
-        self.meta_label.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(5, 0))
+        self.meta_label.grid(row=1, column=0, columnspan=4, sticky="ew", pady=(5, 0))
         self._bind_fit(heading, self.resize_heading)
 
         # 双列对称「项目配置」卡：顶部路径对照 + 底部单行同步名称与连接入口。
@@ -515,10 +529,11 @@ class SyncApp:
         repo_tile.pack(side="left")
         vector_icon(repo_tile.content, 17, background=ICON_TILE, kind="folder", color=ACCENT).pack()
         repo_text = tk.Frame(repo_head, background=PANEL)
-        repo_text.pack(side="left", padx=(10, 0))
-        ttk.Label(repo_text, textvariable=self.repo_title, style="Section.TLabel").pack(anchor="w")
+        repo_text.pack(side="left", padx=(10, 0), expand=True, fill="x")
+        ttk.Label(repo_text, textvariable=self.repo_title, style="Section.TLabel",
+                  anchor="w", width=1).pack(fill="x")
         tk.Label(repo_text, textvariable=self.repo_subtitle, background=PANEL, foreground="#8c90a0",
-                 font=self.brand_sub_font).pack(anchor="w", pady=(1, 0))
+                 font=self.brand_sub_font, anchor="w", width=1).pack(fill="x", pady=(1, 0))
         self.repo_copy_btn = vector_icon(repo_head, 15, background=PANEL, kind="copy", color="#9396a6")
         self.repo_copy_btn.configure(cursor="hand2")
         self.repo_copy_btn.pack(side="right", padx=(6, 2))
@@ -530,10 +545,11 @@ class SyncApp:
         self.repo_box = RoundedPanel(repo, background=PANEL, fill=PATH_FILL, border=PATH_BORDER,
                                      padding=(12, 9), radius=9)
         self.repo_box.grid(row=1, column=0, sticky="ew", pady=(9, 0))
-        self.repo_prefix_label = tk.Label(self.repo_box.content, textvariable=self.repo_prefix,
+        # 双列宽度由卡片决定，路径文字的自然宽度不能撑动两列和中间的图标。
+        self.repo_prefix_label = tk.Label(self.repo_box.content, textvariable=self.repo_prefix, width=1,
                                           background=PATH_FILL, foreground="#797d8e", font=self.url_font, anchor="w")
         self.repo_prefix_label.pack(fill="x")
-        self.repo_leaf_label = tk.Label(self.repo_box.content, textvariable=self.repo_leaf,
+        self.repo_leaf_label = tk.Label(self.repo_box.content, textvariable=self.repo_leaf, width=1,
                                         background=PATH_FILL, foreground="#262436", font=self.url_leaf_font, anchor="w")
         self.repo_leaf_label.pack(fill="x", pady=(2, 0))
         for widget in (self.repo_box, self.repo_box.content, self.repo_prefix_label, self.repo_leaf_label):
@@ -572,10 +588,10 @@ class SyncApp:
         self.target_box = RoundedPanel(target, background=PANEL, fill=PATH_FILL, border=PATH_BORDER,
                                        padding=(12, 9), radius=9)
         self.target_box.grid(row=1, column=0, sticky="ew", pady=(9, 0))
-        self.target_prefix_label = tk.Label(self.target_box.content, textvariable=self.target_prefix,
+        self.target_prefix_label = tk.Label(self.target_box.content, textvariable=self.target_prefix, width=1,
                                             background=PATH_FILL, foreground="#797d8e", font=self.url_font, anchor="w")
         self.target_prefix_label.pack(fill="x")
-        self.target_leaf_label = tk.Label(self.target_box.content, textvariable=self.target_leaf,
+        self.target_leaf_label = tk.Label(self.target_box.content, textvariable=self.target_leaf, width=1,
                                           background=PATH_FILL, foreground="#262436", font=self.url_leaf_font, anchor="w")
         self.target_leaf_label.pack(fill="x", pady=(2, 0))
         for widget in (self.target_box, self.target_box.content, self.target_prefix_label, self.target_leaf_label):
@@ -669,17 +685,19 @@ class SyncApp:
         self.upload_icon = ButtonIcon(
             self.upload_button, "cloud-up", size=18, color="#ffffff", font=self.action_font,
             bg=GRADIENT[0], hover_bg=GRADIENT_HOVER[0], gap=7, offset_y=0,
+            min_text_width=self.action_font.measure("上传本地提交"),
         )
         self.pull_icon = ButtonIcon(
             self.pull_button, "cloud-down", size=18, color="#4b4860", font=self.action_font,
             bg=PANEL, hover_bg="#f5f6f9", gap=7, offset_y=0,
+            min_text_width=self.action_font.measure("拉取远端文件夹"),
         )
 
         self.hint_row = ttk.Frame(layout)
         self.hint_row.grid(row=4, column=0, sticky="ew", pady=(9, 0))
         vector_icon(self.hint_row, 13, background=BACKGROUND, kind="info", color="#8c90a0").pack(side="left")
-        ttk.Label(self.hint_row, textvariable=self.hint_text, foreground=MUTED,
-                  font=self.label_font).pack(side="left", padx=(6, 0))
+        ttk.Label(self.hint_row, textvariable=self.hint_text, foreground=MUTED, anchor="w",
+                  font=self.label_font).pack(side="left", padx=(6, 0), fill="x", expand=True)
 
         self.banner = RoundedPanel(layout, background=BACKGROUND, fill=SUCCESS_FILL,
                                    border=SUCCESS_BORDER, padding=(14, 10), radius=12)
@@ -848,7 +866,7 @@ class SyncApp:
                         for item in self.settings.projects]
             candidate = replace(self.settings, projects=projects)
             try:
-                self.settings_store.save(candidate)
+                self.save_settings(candidate)
             except (SyncError, OSError, ValueError) as error:
                 self.show_name_error(str(error))
                 return "break"
@@ -938,7 +956,7 @@ class SyncApp:
         return self._split_local_path(url)
 
     def _bind_fit(self, widget, callback):
-        """窗口尺寸变化时重排文本；项目切换批量更新期间挂起，避免逐帧跳动。"""
+        """窗口尺寸变化时按实际宽度重排文本。"""
         widget.bind(
             "<Configure>",
             lambda event: self._on_configure_fit(callback, event),
@@ -946,154 +964,79 @@ class SyncApp:
         )
 
     def _on_configure_fit(self, callback, event):
-        if self._layout_suspended:
-            return None
         try:
             if not self.root.winfo_exists():
                 return None
-            self._calibrate_metrics()
         except tk.TclError:
             # 窗口销毁期间仍可能收到已排队的 Configure 事件。
             return None
         return callback(event)
 
-    def _calibrate_metrics(self):
-        """首次真实布局后记录各控件的固定宽度与字体度量偏移，之后可直接预测最终宽度。"""
-        if self.heading.winfo_width() <= 1:
-            return
-        metrics = self._metrics
-        if "status_offset" not in metrics and self.status_pill.winfo_manager():
-            metrics["status_offset"] = (
-                self.status_pill.winfo_reqwidth() - self.status_font.measure(self.heading_status_text.get())
-            )
-        if "stop_width" not in metrics and self.stop_button.winfo_reqwidth() > 1:
-            metrics["stop_width"] = self.stop_button.winfo_reqwidth()
-        if "branch_offset" not in metrics and self.branch_button.winfo_manager():
-            metrics["branch_offset"] = (
-                self.branch_button.winfo_reqwidth() - self.nav_font.measure(self.branch_display.get())
-            )
-        footer = self.connection_info.master
-        if "footer_extra" not in metrics and footer.winfo_width() > 1:
-            metrics["footer_extra"] = (
-                footer.winfo_width() - self.name_area.winfo_width()
-                - self.label_font.measure(self.connection_summary.get())
-            )
-
-    def _predicted_tools_width(self):
-        """预测标题右侧工具区宽度，避免依赖尚未刷新的 winfo_reqwidth。"""
-        metrics = self._metrics
-        if not metrics or "status_offset" not in metrics:
-            return self.heading_tools.winfo_reqwidth()
-        width = metrics["status_offset"] + self.status_font.measure(self.heading_status_text.get())
-        if self.branch_button.winfo_manager() and "branch_offset" in metrics:
-            width += metrics["branch_offset"] + self.nav_font.measure(self.branch_display.get()) + 10
-        elif self.branch_button.winfo_manager():
-            return self.heading_tools.winfo_reqwidth()
-        if self.stop_button.winfo_manager() and "stop_width" in metrics:
-            width += metrics["stop_width"] + 8
-        return width
-
-    def _predicted_name_area_width(self):
-        """预测同步名称可用宽度，避免右侧连接说明变化后按旧宽度截断。"""
-        metrics = self._metrics
-        if "footer_extra" not in metrics:
-            return self.name_area.winfo_width()
-        footer = self.connection_info.master
-        available = footer.winfo_width() - metrics["footer_extra"] - self.label_font.measure(self.connection_summary.get())
-        return max(1, available)
-
     def _set_text(self, variable, value):
         """只在显示值变化时写入文本变量，避免触发无意义的重新布局。"""
-        if variable.get() == value:
-            return False
-        variable.set(value)
-        return True
+        if variable.get() != value:
+            variable.set(value)
 
     def fit_target(self, event=None):
         width = max(80, self.target_box.winfo_width() - 28)
         prefix, leaf = self._split_target_url(self.target_path.get())
-        changed = self._set_text(self.target_prefix, ellipsize(prefix, self.url_font, width))
-        changed |= self._set_text(self.target_leaf, ellipsize(leaf, self.url_leaf_font, width))
-        return changed
+        self._set_text(self.target_prefix, ellipsize(prefix, self.url_font, width))
+        self._set_text(self.target_leaf, ellipsize(leaf, self.url_leaf_font, width))
 
     def fit_repo(self, event=None):
         """路径在目录分隔符处拆成两行，避免把仓库名从单词中间折断。"""
-        changed = False
         if event is not None and self.link_canvas.winfo_height() != event.height:
             self.link_canvas.configure(height=event.height)
-            changed = True
         width = max(80, self.repo_box.winfo_width() - 28)
         prefix, leaf = self._split_local_path(self.repo_path.get())
-        changed |= self._set_text(self.repo_prefix, ellipsize(prefix, self.url_font, width))
-        changed |= self._set_text(self.repo_leaf, ellipsize(leaf, self.url_leaf_font, width))
-        return changed
+        self._set_text(self.repo_prefix, ellipsize(prefix, self.url_font, width))
+        self._set_text(self.repo_leaf, ellipsize(leaf, self.url_leaf_font, width))
 
     def resize_heading(self, event=None):
         # 忙碌时还要容纳停止按钮，优先缩短分支和进度，保留可辨认的项目标题。
         width = self.heading.winfo_width()
         branch_limit = min(200, max(92, width - 510)) if self.busy else 200
-        changed = self._set_text(self.branch_display, ellipsize(self.branch, self.nav_font, branch_limit))
-        changed |= self._set_text(
+        self._set_text(self.branch_display, ellipsize(self.branch_text.get(), self.nav_font, branch_limit))
+        self._set_text(
             self.heading_status_text,
             ellipsize(self.status_message, self.status_font, min(240, max(138, width - 480))),
         )
-        tools_width = self._predicted_tools_width()
-        available = max(60, width - tools_width - 20)
-        changed |= self._set_text(self.display_title, ellipsize(self.title.get(), self.title_font, available))
+        available = max(60, self.title_label.winfo_width() - 6)
+        self._set_text(self.display_title, ellipsize(self.title.get(), self.title_font, available))
         meta = ellipsize(self.meta_summary.get(), self.small_font, max(60, width - 6))
         if self.meta_label.cget("text") != meta:
             self.meta_label.configure(text=meta)
-            changed = True
         if self.banner_message:
             caption = ellipsize(self.banner_message, self.small_font, max(60, width - 36))
             if self.banner_caption.cget("text") != caption:
                 self.banner_caption.configure(text=caption)
-                changed = True
-        toolbar_width = self.breadcrumb_label.master.winfo_width()
-        breadcrumb_width = max(100, toolbar_width - self.refresh_button.winfo_reqwidth()
-                               - self.project_button.winfo_reqwidth() - 40)
+        breadcrumb_width = max(100, self.breadcrumb_label.winfo_width() - 6)
         crumb = f"项目管理  /  {self.title.get()}" if self.active_project() else "项目管理"
-        changed |= self._set_text(self.breadcrumb, ellipsize(crumb, self.crumb_font, breadcrumb_width))
-        return changed
+        self._set_text(self.breadcrumb, ellipsize(crumb, self.crumb_font, breadcrumb_width))
 
     def fit_sync_name(self, event=None):
         """只截短静态标签，给铅笔或确认按钮留出位置，编辑框始终持有完整值。"""
-        available = self._predicted_name_area_width()
+        available = self.name_area.winfo_width()
         if self.editing_name:
             width = available - self.name_actions.winfo_reqwidth() - 4
-            changed = False
         else:
-            width = min(available - 30, self.pill_font.measure(self.sync_name.get()) + 24)
-            changed = self._set_text(
+            # 常用短名称共用宽度，避免名称底板和铅笔跟着每次切换移动。
+            width = min(available - 30, max(128, self.pill_font.measure(self.sync_name.get()) + 24))
+            self._set_text(
                 self.sync_display, ellipsize(self.sync_name.get(), self.pill_font, max(1, width - 24)),
             )
         width = max(44, width)
         if int(float(self.name_pill.cget("width"))) != width:
             self.name_pill.configure(width=width)
-            changed = True
-        return changed
-
-    def _finish_project_layout(self):
-        """按预测宽度写入最终文本后同步布局一次，让切换只占一帧；未校准时用真实宽度再校准。"""
-        self.relayout_panels()
-        self.root.update_idletasks()
-        self._calibrate_metrics()
-        if self.relayout_panels():
-            self.root.update_idletasks()
 
     def relayout_panels(self):
-        """统一重排标题区、路径与同步名称；返回是否仍有改动需要再次校准。"""
-        changed = self.resize_heading()
-        changed |= self.fit_repo()
-        changed |= self.fit_target()
-        changed |= self.fit_sync_name()
+        """统一更新文本，交还 Tk 在事件循环中完成布局，避免嵌套强制刷新。"""
+        self.fit_repo()
+        self.fit_target()
+        self.fit_sync_name()
         # 中间连接示意的高度跟随本地路径框，避免只依赖 Configure 回调同步。
         if self.link_canvas.winfo_height() != self.repo_box.winfo_height():
             self.link_canvas.configure(height=self.repo_box.winfo_height())
-            changed = True
-        return changed
-
-
 
     def restore_settings(self):
         try:
@@ -1116,7 +1059,7 @@ class SyncApp:
         folders = [Path(project.path).name or project.name for project in self.settings.projects]
         counts = Counter(folder.casefold() for folder in folders)
         query = self.project_query.get().strip().casefold()
-        self.project_count.set(str(len(self.settings.projects)))
+        self._set_text(self.project_count, str(len(self.settings.projects)))
         rows = []
         for project, folder in zip(self.settings.projects, folders):
             if query and query not in f"{folder} {project.name} {project.path}".casefold():
@@ -1135,142 +1078,179 @@ class SyncApp:
             )
             self.list_empty.place(x=8, y=10)
 
-    def _refresh_project_types(self, refresh_all):
-        """打开时核对整个列表，切换或刷新时只检查当前目录。失效路径保留原类型。"""
+    def _refresh_project_types(self):
+        """打开时核对其余项目，选中项目由本次完整检查处理。"""
         projects = list(self.settings.projects)
-        failure = ""
         for index, item in enumerate(projects):
-            selected = item.path == self.settings.selected
-            if not refresh_all and not selected:
+            if item.path == self.settings.selected:
                 continue
             try:
                 _, kind = detect_project(item.path, saved=True)
-            except (SyncError, OSError, ValueError) as error:
-                if selected:
-                    failure = str(error)
+            except (SyncError, OSError, ValueError, RuntimeError):
                 continue
             if item.kind != kind:
                 projects[index] = replace(item, kind=kind)
+        if projects != self.settings.projects:
+            self.settings = replace(self.settings, projects=projects)
+            self._schedule_save()
+        self.render_project_list()
 
-        changed = projects != self.settings.projects
-        if changed:
-            candidate = replace(self.settings, projects=projects)
-            try:
-                self.settings_store.save(candidate)
-            except (SyncError, OSError, ValueError) as error:
-                # 类型由目录决定。即使配置被另一窗口更新，也不能退回旧的传输格式。
-                self.write_log(f"已识别项目类型，但未能保存。{error}", failed=True)
-            self.settings = candidate
-        if refresh_all or changed:
-            self.render_project_list()
-        return failure
+    def _cancel_probe(self):
+        """已启动的只读检查可以自行结束，撤销轮询后不再接收它的结果。"""
+        if self._probe_after is not None:
+            self.root.after_cancel(self._probe_after)
+            self._probe_after = None
+        if self._probe is not None:
+            self._probe.cancel()
+            self._probe = None
+        if self._dim_after is not None:
+            self.root.after_cancel(self._dim_after)
+            self._dim_after = None
 
-    def refresh_project(self, *, update_status=True, refresh_all=False):
+    def refresh_project(self, *, refresh_all=False, background=False):
+        """切换和手动刷新先显示本机信息。任务收尾仍需立即取得实际分支和项目类型。"""
         if not self.leave_name_editor():
             return
         self.branch_menu.close()
-        failure = self._refresh_project_types(refresh_all)
+        self._cancel_probe()
+        self.hide_banner()
+        if refresh_all:
+            self._refresh_project_types()
         project = self.active_project()
+        if project is None:
+            self._render_project(None)
+            self._show_project_state("", "")
+            return
 
-        # 先完成需要读取目录和 Git 状态的判断，再一次性写入界面。
-        kind = project.kind if project else KIND_GIT
-        connection = (project.connection or self.settings.default) if project else None
-        branch = ""
-        if project is not None and not failure and kind == KIND_GIT:
-            try:
-                _, branch = inspect_repository(project.path)
-            except (SyncError, OSError, ValueError) as error:
-                failure = str(error)
-        ready = project is not None and not failure
+        if background:
+            # Git 子进程创建期间可能短暂占用解释器，先提交界面变更再启动它。
+            if project.kind == KIND_FOLDER:
+                self._probe = self._probes.submit(inspect_project, project.path, project.kind)
+            self._render_project(project)
+            if self._probe is not None and self._probe.done():
+                self._poll_probe()
+                return
+            # 禁用立即生效，仅在检查较慢时切换为灰色，避免来回闪烁。
+            self._dim_after = self.root.after(150, self._dim_actions)
+            self._show_project_state("", "", checking=True)
+            self._probe_after = self.root.after(8, self._poll_probe)
+            if self._probe is None:
+                self._probe = self._probes.submit(inspect_project, project.path, project.kind)
+        else:
+            self._apply_probe(*inspect_project(project.path, project.kind), render=True)
 
-        # 批量写入期间挂起 Configure 重排，结束后同步校准到固定点，避免逐帧跳动。
-        self._layout_suspended = True
+    def _poll_probe(self):
+        """仅在 Tk 线程读取最新 Future，同一路径 A→B→A 也不会复用旧请求。"""
+        self._probe_after = None
+        if not self._probe.done():
+            self._probe_after = self.root.after(8, self._poll_probe)
+            return
+        probe = self._probe
+        self._cancel_probe()
         try:
-            self.branch = branch
-            self.kind = kind
-            self.target_ready = ready
-            self._set_text(self.title, (Path(project.path).name or project.name) if project else "选择项目")
-            self._set_text(self.repo_path, project.path if project else "")
-            self._set_text(self.repo_title, "本地仓库")
-            self._set_text(self.repo_subtitle, "Git 工作目录")
-            self._set_text(self.meta_summary, "")
-            self._set_text(self.branch_text, branch)
+            result = probe.result()
+        except Exception:
+            # 后台异常也必须结束检查态，并保持同步不可用。
+            result = self.kind, "", "项目检查失败，请刷新后重试。"
+        self._apply_probe(*result)
+
+    def _dim_actions(self):
+        self._dim_after = None
+        if not self._probe.done():
+            self.set_busy(self.busy)
+
+    def _apply_probe(self, kind, branch, failure, *, render=False):
+        """只在首次展示或类型变化时重排详情，普通检查只更新分支和可用状态。"""
+        project = self.active_project()
+        if kind != project.kind:
+            # 用户可能已改名或改过连接，只把探测得到的类型合并到最新设置。
+            project = replace(project, kind=kind)
+            projects = [project if item.path == project.path else item for item in self.settings.projects]
+            self.settings = replace(self.settings, projects=projects)
+            self._schedule_save()
+            self.render_project_list()
+            render = True
+        if branch:
+            self._branch_cache[project.path] = branch
+        else:
+            self._branch_cache.pop(project.path, None)
+        if render:
+            self._render_project(project)
+        self._show_project_state(branch, failure)
+
+    def _show_project_state(self, branch, failure, *, checking=False):
+        """缓存仅供显示，任务和分支菜单只能使用本次检查确认的分支。"""
+        project = self.active_project()
+        self.branch = branch
+        self.target_ready = bool(project and not checking and not failure)
+        display = branch
+        if project is None:
+            self.status_pill.grid_remove()
+        elif checking:
+            if self.kind == KIND_GIT:
+                display = self._branch_cache.get(project.path, "")
+            self.set_status("正在检查…")
+        elif failure:
+            self.set_status("当前文件夹不可同步" if self.kind == KIND_FOLDER else "当前仓库不可同步", failed=True)
+            self.write_log(failure, failed=True)
+        else:
+            self.set_status("文件夹已就绪" if self.kind == KIND_FOLDER else "仓库已就绪", completed=True)
+        self._set_text(self.branch_text, display)
+        if display and not self.branch_button.winfo_manager():
+            self.branch_button.grid()
+        elif not display and self.branch_button.winfo_manager():
+            self.branch_button.grid_remove()
+        self.set_busy(self.busy)
+
+    def _render_project(self, project):
+        """项目或类型变化时更新静态信息，后台返回分支时不重复排版整页。"""
+        self.kind = kind = project.kind if project else KIND_GIT
+        self._set_text(self.title, (Path(project.path).name or project.name) if project else "选择项目")
+        self._set_text(self.repo_path, project.path if project else "")
+        if not self.editing_name:
             self._set_text(self.sync_name, project.name if project else "")
+        if project is None:
+            for widget in (self.detail, self.actions, self.hint_row):
+                widget.grid_remove()
+            self._set_text(self.meta_summary, "")
             self._set_text(self.target_path, "")
             self._set_text(self.connection_summary, "")
-            self._set_text(self.hint_text, "仅上传当前分支已提交到 Git 的历史；拉取校验摘要后仅允许快进更新")
-            self.hide_banner()
-            if project is None:
-                for widget in (self.detail, self.actions, self.hint_row):
-                    if widget.winfo_manager():
-                        widget.grid_remove()
-                if self.branch_button.winfo_manager():
-                    self.branch_button.pack_forget()
-                empty_hint = "点击侧栏的「＋」选择目录，自动识别 Git 仓库或普通文件夹"
-                if self.log_empty_sub.cget("text") != empty_hint:
-                    self.log_empty_sub.configure(text=empty_hint)
-                self.set_busy(self.busy)
-                if update_status:
-                    self.set_status("添加本地文件夹后即可同步。")
-                # 没有项目时不显示状态胶囊。
-                self.status_pill.pack_forget()
-                self._finish_project_layout()
-                return
-            for widget in (self.detail, self.actions, self.hint_row):
-                if not widget.winfo_manager():
-                    widget.grid()
-            source = "项目自定义设置" if project.connection else "使用默认 ZFile 设置"
-            storage = connection.storage.strip("/")
-            folder = connection.folder if connection.folder.startswith("/") else "/" + connection.folder
-            self._set_text(self.target_path, f"{connection.site.strip().rstrip('/')}/{storage}{folder}")
-            self._set_text(self.connection_summary, source)
-            # 元信息只展示真实配置：公共目录没有账号时不补任何内容。
-            meta_parts = ["Git 仓库", "单分支 bundle 同步"] if kind == KIND_GIT else ["普通文件夹", "zip 打包同步"]
-            if connection.username:
-                meta_parts.append(f"账号 {connection.username}")
-            self._set_text(self.meta_summary, "  ·  ".join(meta_parts))
-            empty_hint = f"点击「{self.upload_label()}」或「{self.pull_label()}」后，进度与结果将显示在这里"
-            if self.log_empty_sub.cget("text") != empty_hint:
-                self.log_empty_sub.configure(text=empty_hint)
-            refresh_text = "刷新仓库" if kind == KIND_GIT else "刷新文件夹"
-            if self.refresh_button.cget("text") != refresh_text:
-                self.refresh_button.configure(text=refresh_text)
-            if not self.busy:
-                if self.upload_button.cget("text") != self.upload_label():
-                    self.upload_button.configure(text=self.upload_label())
-                    self.upload_icon.layout()
-                if self.pull_button.cget("text") != self.pull_label():
-                    self.pull_button.configure(text=self.pull_label())
-                    self.pull_icon.layout()
-            if kind == KIND_FOLDER:
-                # 文件夹项目没有分支，配置卡改为显示文件夹标题和就绪标记。
-                self._set_text(self.repo_title, "本地文件夹")
-                self._set_text(self.repo_subtitle, "普通文件目录")
-                self._set_text(self.hint_text, "直接打包文件夹中的现有文件；拉取时覆盖同名文件并保留其他文件")
-            if failure:
-                status = "当前文件夹不可同步" if kind == KIND_FOLDER else "当前仓库不可同步"
-                if update_status:
-                    self.set_status(status, failed=True)
-                    self.write_log(failure)
-            elif kind == KIND_FOLDER:
-                if update_status:
-                    self.set_status("文件夹已就绪", completed=True)
-            elif update_status:
-                self.set_status("仓库已就绪", completed=True)
-            # 状态胶囊先就位后再插入分支按钮，空配置首次添加项目时次序也正确。
-            show_branch = kind == KIND_GIT and ready
-            if show_branch:
-                if not self.branch_button.winfo_manager():
-                    if self.status_pill.winfo_manager():
-                        self.branch_button.pack(side="left", before=self.status_pill, padx=(0, 10))
-                    else:
-                        self.branch_button.pack(side="left", padx=(0, 10))
-            elif self.branch_button.winfo_manager():
-                self.branch_button.pack_forget()
-            self.set_busy(self.busy)
-            self._finish_project_layout()
-        finally:
-            self._layout_suspended = False
+            self.log_empty_sub.configure(text="点击侧栏的「＋」选择目录，自动识别 Git 仓库或普通文件夹")
+            return
+
+        folder_mode = kind == KIND_FOLDER
+        self._set_text(self.repo_title, "本地文件夹" if folder_mode else "本地仓库")
+        self._set_text(self.repo_subtitle, "普通文件目录" if folder_mode else "Git 工作目录")
+        self._set_text(self.hint_text, (
+            "直接打包文件夹中的现有文件；拉取时覆盖同名文件并保留其他文件" if folder_mode
+            else "仅上传当前分支已提交到 Git 的历史；拉取校验摘要后仅允许快进更新"
+        ))
+        connection = project.connection or self.settings.default
+        for widget in (self.detail, self.actions, self.hint_row):
+            if not widget.winfo_manager():
+                widget.grid()
+        source = "项目自定义设置" if project.connection else "使用默认 ZFile 设置"
+        storage = connection.storage.strip("/")
+        folder = connection.folder if connection.folder.startswith("/") else "/" + connection.folder
+        self._set_text(self.target_path, f"{connection.site.strip().rstrip('/')}/{storage}{folder}")
+        self._set_text(self.connection_summary, source)
+        # 元信息只展示真实配置：公共目录没有账号时不补任何内容。
+        meta_parts = ["Git 仓库", "单分支 bundle 同步"] if kind == KIND_GIT else ["普通文件夹", "zip 打包同步"]
+        if connection.username:
+            meta_parts.append(f"账号 {connection.username}")
+        self._set_text(self.meta_summary, "  ·  ".join(meta_parts))
+        empty_hint = f"点击「{self.upload_label()}」或「{self.pull_label()}」后，进度与结果将显示在这里"
+        if self.log_empty_sub.cget("text") != empty_hint:
+            self.log_empty_sub.configure(text=empty_hint)
+        refresh_text = "刷新仓库" if kind == KIND_GIT else "刷新文件夹"
+        if self.refresh_button.cget("text") != refresh_text:
+            self.refresh_button.configure(text=refresh_text)
+        if not self.busy:
+            if self.upload_button.cget("text") != self.upload_label():
+                self.upload_button.configure(text=self.upload_label())
+            if self.pull_button.cget("text") != self.pull_label():
+                self.pull_button.configure(text=self.pull_label())
+        self.relayout_panels()
 
     def _set_enabled(self, widget, enabled):
         """只在禁用状态确实变化时切换，避免重复刷新触发整块重绘。"""
@@ -1288,15 +1268,11 @@ class SyncApp:
         self.busy = busy
         if busy:
             self.branch_menu.close()
-            anchor = self.branch_button if self.branch_button.winfo_manager() else self.status_pill
             if not self.stop_button.winfo_manager():
-                if anchor.winfo_manager():
-                    self.stop_button.pack(side="left", before=anchor, padx=(0, 8))
-                else:
-                    self.stop_button.pack(side="left", padx=(0, 8))
+                self.stop_button.grid()
             self._set_enabled(self.stop_button, not self.stopping)
         elif self.stop_button.winfo_manager():
-            self.stop_button.pack_forget()
+            self.stop_button.grid_remove()
         can_edit = self.ready and not busy
         self._set_enabled(self.nav_projects, can_edit)
         self._set_enabled(self.add_button, can_edit)
@@ -1323,17 +1299,21 @@ class SyncApp:
             self.url_open_btn.configure(cursor=icon_cursor)
         self._update_clear_log_state()
         target_ready = can_edit and self.target_ready
+        checking = self._dim_after is not None
+        for button in (self.upload_button, self.pull_button, self.branch_button):
+            if button.instate(["alternate"]) != checking:
+                button.state(("alternate",) if checking else ("!alternate",))
         self._set_enabled(self.upload_button, target_ready)
         self._set_enabled(self.pull_button, target_ready)
         # 禁用时按钮背景变浅灰，图标底色与文字颜色一起切换，避免残留彩色方块。
-        if target_ready:
+        if target_ready or checking:
             self.upload_icon.set_background(GRADIENT, GRADIENT_HOVER)
             self.pull_icon.set_background(PANEL, "#f5f6f9")
         else:
             self.upload_icon.set_background("#dcd9ea")
             self.pull_icon.set_background("#f1f2f6")
-        self.upload_icon.set_color("#ffffff" if target_ready else "#9a95ab")
-        self.pull_icon.set_color("#4b4860" if target_ready else "#9a95ab")
+        self.upload_icon.set_color("#ffffff" if target_ready or checking else "#9a95ab")
+        self.pull_icon.set_color("#4b4860" if target_ready or checking else "#9a95ab")
 
     def write_log(self, text="", *, reset=False, failed=False):
         """按所选项目保存本次打开期间的真实日志，切换项目时不混入别的仓库。"""
@@ -1343,7 +1323,8 @@ class SyncApp:
         entries = self.project_logs.setdefault(key, [])
         if text:
             entries.append((datetime.now().astimezone().strftime("%H:%M:%S"), text, failed, self.branch))
-        render = (key, tuple(entries))
+        # 空日志共用同一占位画面，切换时无需清空再定位。
+        render = (key, tuple(entries)) if entries else ()
         if not reset and render == getattr(self, "_log_render", None):
             return
         self._log_render = render
@@ -1397,7 +1378,7 @@ class SyncApp:
         self.status_dot.configure(background=fill)
         self.draw_status_dot(dot)
         if not self.status_pill.winfo_manager():
-            self.status_pill.pack(side="left")
+            self.status_pill.grid()
 
     def show_result_banner(self, kind, title, caption):
         """结果横幅保留到下一次操作，颜色与标题图标区分成功、失败和停止。"""
@@ -1514,6 +1495,7 @@ class SyncApp:
             self.root.focus_force()
         # 已移除项目的会话日志不再保留，避免残留在内存中。
         self.project_logs.pop(project.path, None)
+        self._branch_cache.pop(project.path, None)
         self.set_status(f"已从列表移除「{folder}」，本地文件夹未改动。", completed=True)
         if remaining:
             self.project_list.focus_set()
@@ -1592,15 +1574,47 @@ class SyncApp:
             return self.finish_name_edit()
 
     def select_project(self, path):
+        """鼠标和键盘切换只更新当前选择，合并连续切换产生的配置写入。"""
         if not self.ready or self.busy or not self.leave_name_editor():
             return
         if path != self.settings.selected and any(project.path == path for project in self.settings.projects):
-            self.save_project_choice(replace(self.settings, selected=path))
+            self.settings = replace(self.settings, selected=path)
+            self._schedule_save()
+            self.render_project_list()
+            self.write_log()
             self.project_list.focus_set()
+            self.refresh_project(background=True)
+
+    def _schedule_save(self):
+        """连续操作只保存最后一次选择，关闭窗口时提前写入。"""
+        if self._save_after is not None:
+            self.root.after_cancel(self._save_after)
+        self._save_after = self.root.after(300, self._flush_selection)
+
+    def save_settings(self, candidate):
+        """显式保存已包含最新选择，成功后取消多余的定时写入。"""
+        self.settings_store.save(candidate)
+        if self._save_after is not None:
+            self.root.after_cancel(self._save_after)
+            self._save_after = None
+
+    def _flush_selection(self, *, exiting=False):
+        """按写入时的最新设置保存，沿用文件锁和并发修改保护。"""
+        self._save_after = None
+        try:
+            self.settings_store.save(self.settings)
+        except (SyncError, OSError, ValueError) as error:
+            message = f"未能保存最近的项目选择或类型。{error}"
+            if exiting:
+                # 退出时日志即将消失，保留原配置并明确提示写入失败。
+                messagebox.showwarning("保存项目选择失败", message, parent=self.root)
+            else:
+                self.write_log(message, failed=True)
 
     def save_project_choice(self, candidate, *, reveal=False):
+        """添加或移除项目必须先保存成功，再替换窗口内的项目列表。"""
         try:
-            self.settings_store.save(candidate)
+            self.save_settings(candidate)
         except (SyncError, OSError, ValueError) as error:
             self.render_project_list()
             self.set_status("保存项目列表失败", failed=True)
@@ -1623,7 +1637,7 @@ class SyncApp:
         """在后台进程执行 git checkout，不阻塞窗口，完成后刷新项目状态。"""
         project = self.active_project()
         if (
-            self.busy or not self.ready or not project or project.kind != KIND_GIT
+            self.busy or not self.ready or not self.target_ready or not project or project.kind != KIND_GIT
             or not branch or branch == self.branch
         ):
             return
@@ -1766,7 +1780,7 @@ class SyncApp:
                 self.upload_icon.layout()
                 self.pull_icon.layout()
                 if self.closing:
-                    self.root.destroy()
+                    self.close()
                 elif event == EVENT_DONE:
                     # 回收任务并恢复按钮后显示非阻塞提醒；停止和退出不提示成功。
                     self.show_success_notice(label, completed_project, completed_branch, elapsed)
@@ -1775,12 +1789,17 @@ class SyncApp:
             self.root.after(100, self.poll_results, label)
 
     def close(self):
-        """先结束当前同步及其 Git 子进程，再关闭窗口并退出应用。"""
+        """停止同步、取消检查回调并保存最近选择，然后关闭窗口。"""
         self.dismiss_success_notice()
         if self.busy:
             self.closing = True
             self.stop()
         else:
+            self._cancel_probe()
+            self._probes.shutdown(wait=False, cancel_futures=True)
+            if self._save_after is not None:
+                self.root.after_cancel(self._save_after)
+                self._flush_selection(exiting=True)
             self.root.destroy()
 
 

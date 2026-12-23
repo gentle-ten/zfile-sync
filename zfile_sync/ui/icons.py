@@ -291,9 +291,10 @@ class ButtonIcon:
     """透明占位图让 ttk 正常排版「图标+文字」，再在占位处叠矢量图标，左对齐和居中都准确。"""
 
     def __init__(self, button, kind, *, size, color, font, bg, hover_bg,
-                 gap=7, direction=None, padx=10, anchor="center", halo=None, offset_y=0):
+                 gap=7, direction=None, padx=10, anchor="center", halo=None, offset_y=0, min_text_width=0):
         self.button, self.kind, self.size = button, kind, size
         self.offset_y = offset_y
+        self.min_text_width = min_text_width
         self.color, self.font, self.gap, self.direction = color, font, gap, direction
         self.bg, self.hover_bg, self.padx, self.anchor = bg, hover_bg, padx, anchor
         self.halo = halo
@@ -346,7 +347,8 @@ class ButtonIcon:
             left = self.padx
         else:
             # 居中按钮：占位图和文字作为一组一起居中；ttk 在图标与文字之间固定留 4 像素。
-            text_width = self.font.measure(self.button.cget("text"))
+            # 操作按钮按两种项目中较宽的文案定位，避免切换时图标横跳。
+            text_width = max(self.min_text_width, self.font.measure(self.button.cget("text")))
             content = width - 2 * self.padx
             left = self.padx + max(0, (content - (self.size + self.gap + text_width + 4)) // 2)
         self.left = left
