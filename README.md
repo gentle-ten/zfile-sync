@@ -14,11 +14,13 @@ Mac 与 Windows 共用的多项目同步工具。通过共同可访问的 ZFile 
 | --- | --- |
 | Mac 独立版 | 从 `dist` 单独复制 `ZFile 代码同步-macOS-arm64-日期-时间.app`，适用于 Apple 芯片 Mac，macOS 13 及以上 |
 | Mac 源码版 | 双击根目录的 [ZFile 代码同步.app](<ZFile 代码同步.app>)，直接运行当前源码 |
-| Windows 单文件版 | 双击从 `dist` 复制的 `ZFile 代码同步-Windows-x64-日期-时间.exe`，无需手动解压 |
+| Windows 单文件版 | 只复制 `dist` 中的 `ZFile 代码同步-Windows-x64-日期-时间.exe`。首次双击自动解包，以后复用本机缓存 |
 | Windows 源码版 | 在完整文件夹内双击 [ZFile 代码同步.exe](<ZFile 代码同步.exe>)，此入口不能单独复制 |
 | 修改后检查文件（开发用） | 运行 `python3 -B build_packages.py`；原 `Build Packages` 双击入口也只校验文件，不再生成 ZIP |
 
 Mac 和 Windows 源码版需要 Python 3.9+，界面库从 `vendor` 加载。普通文件夹项目无需 Git。公共目录无需账号，站点需要验证时在连接设置中填写。
+
+Windows 单文件版将运行文件保存在 `%LOCALAPPDATA%\ZFileSync\Runtime`。同一用户移动或重命名 EXE 后仍可复用。新版内容有变化时会自动建立独立缓存。详见[Windows 运行缓存](docs/打包说明.md#windows-运行缓存)。
 
 源码版请保留整个文件夹，包括 `assets`、`vendor` 和全部 `.py` 文件。根目录现有 Windows 启动器及诊断脚本 `Start Git Sync.cmd` 仍检查系统 Python 的 Tkinter。单文件版直接运行自带的 Python，跳过这两个入口。
 

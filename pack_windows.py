@@ -1,4 +1,4 @@
-"""按需把桌面程序、Windows 界面库和官方内置 Python 打成单文件 EXE。"""
+"""生成 Windows 单文件 EXE，首次启动解包，同一用户后续复用相同内容的运行文件。"""
 
 import argparse
 import hashlib
@@ -42,7 +42,7 @@ VENDOR = {
     ),
 }
 
-# 每次运行单独解包。等待窗口退出后 NSIS 才能清理临时目录，避免提前移除工作进程入口。
+# 命中缓存时直接跳到启动段，跳过 System 插件和整段 LZMA 数据的提取。
 LAUNCHER = r'''
 Unicode true
 Name "ZFile 代码同步"
@@ -51,21 +51,124 @@ Icon "app.ico"
 RequestExecutionLevel user
 SilentInstall silent
 SetCompressor /SOLID lzma
-Section
-    InitPluginsDir
-    SetOutPath "$PLUGINSDIR\app"
-    File /r "payload\*"
+Var RuntimeRoot
+Var CacheDir
+Var Slot
+
+; 只检查长度，不在每次启动时读完所有 DLL。缺失、截断或不可读都视为未命中。
+!macro CheckFile name size
+    FileOpen $0 "$CacheDir\${name}" r
+    IfErrors invalid
+    FileSeek $0 0 END $1
+    FileClose $0
+    IfErrors invalid
+    StrCmp $1 ${size} 0 invalid
+!macroend
+
+Function CheckFiles
     ClearErrors
+@CHECKS@
+    Return
+invalid:
+    SetErrors
+FunctionEnd
+
+; 按顺序跳过中断或损坏的目录，不覆盖可能还在使用的文件。
+; 找到可复用目录时清除错误，否则返回下一个空位置。
+Function FindCache
+    StrCpy $Slot 0
+probe:
+    StrCpy $CacheDir "$RuntimeRoot\@VERSION@-$Slot"
+    IfFileExists "$CacheDir" 0 missing
+    IfFileExists "$CacheDir\.ready" 0 next_slot
+    Call CheckFiles
+    IfErrors next_slot
+    Return
+next_slot:
+    IntOp $Slot $Slot + 1
+    Goto probe
+missing:
+    SetErrors
+FunctionEnd
+
+Section
+    StrCmp "$LOCALAPPDATA" "" cache_failed
+    StrCpy $RuntimeRoot "$LOCALAPPDATA\ZFileSync\Runtime"
+    Call FindCache
+    IfErrors 0 launch
+
+    ; 仅首次解包需要等待。同版本并发启动时，取得锁后再次检查前一个进程的结果。
+    System::Call 'kernel32::CreateMutexW(p 0, i 0, w "Local\ZFileSync-@VERSION@") p .r9'
+    StrCmp $9 0 cache_failed
+    System::Call 'kernel32::WaitForSingleObject(p r9, i 60000) i .r8'
+    ; WAIT_ABANDONED (128) 表示前一个进程意外退出，当前进程已接管互斥锁。
+    StrCmp $8 0 locked
+    StrCmp $8 128 locked
+    System::Call 'kernel32::CloseHandle(p r9)'
+    MessageBox MB_ICONSTOP "等待运行文件准备完成失败，请稍后重新打开 EXE。"
+    SetErrorLevel 1
+    Goto done
+locked:
+    Call FindCache
+    IfErrors 0 unlock
+    ClearErrors
+    CreateDirectory "$RuntimeRoot"
+    IfErrors unpack_failed
+    ; 只向本进程新建的目录写文件，防止跨 Windows 会话同时覆盖同一份缓存。
+    System::Call 'kernel32::CreateDirectoryW(w "$CacheDir", p 0) i .r8'
+    StrCmp $8 0 unpack_failed
+    SetOutPath "$CacheDir"
+    IfErrors unpack_failed
+    File /r "payload\*"
+    IfErrors unpack_failed
+    Call CheckFiles
+    IfErrors unpack_failed
+    ; 最后才发布完成标记。意外退出后，下一次启动会跳过未完成的目录。
+    FileOpen $0 "$CacheDir\.ready" w
+    IfErrors unpack_failed
+    FileClose $0
+unlock:
+    Call ReleaseLock
+launch:
+    ClearErrors
+    SetOutPath "$CacheDir"
+    IfErrors cache_failed
     ExecWait '"$OUTDIR\pythonw.exe" -B -X utf8 "$OUTDIR\sync_app.py"' $0
     IfErrors failed
     StrCmp $0 0 done
 failed:
-    MessageBox MB_ICONSTOP "ZFile 代码同步启动失败或意外退出。请确认使用 64 位 Windows，且临时目录允许运行程序。"
+    MessageBox MB_ICONSTOP "ZFile 代码同步启动失败或意外退出。请确认使用 64 位 Windows，且允许从以下目录运行程序：$\r$\n$CacheDir"
+    SetErrorLevel 1
+    Goto done
+unpack_failed:
+    Call ReleaseLock
+cache_failed:
+    MessageBox MB_ICONSTOP "无法准备运行文件。请检查本地磁盘空间和用户目录权限，稍后重新打开 EXE。"
     SetErrorLevel 1
 done:
-    SetOutPath "$TEMP"
 SectionEnd
+
+; 显示错误或等待窗口退出前释放锁，不阻塞同版本的其他启动请求。
+Function ReleaseLock
+    System::Call 'kernel32::ReleaseMutex(p r9)'
+    System::Call 'kernel32::CloseHandle(p r9)'
+FunctionEnd
 '''
+
+
+def render_launcher(payload):
+    """用有序相对路径和文件摘要标识运行内容，忽略 EXE 文件名、打包时间和构建机路径。"""
+    version = hashlib.sha256()
+    checks = []
+    for path in sorted(payload.rglob("*")):
+        if not path.is_file():
+            continue
+        name = path.relative_to(payload).as_posix()
+        data = path.read_bytes()
+        version.update(name.encode("utf-8") + b"\0" + hashlib.sha256(data).digest())
+        windows_name = name.replace("/", "\\")
+        checks.append(f'    !insertmacro CheckFile "{windows_name}" {len(data)}')
+    return LAUNCHER.replace("@VERSION@", version.hexdigest()[:32]).replace("@CHECKS@", "\n".join(checks))
 
 
 def cached_download(name, url, digest, *, headers=()):
@@ -145,7 +248,7 @@ def prepare_payload(directory, python_zip):
     png = files["assets/app-icon-launch.png"]
     header = struct.pack("<HHHBBBBHHII", 0, 1, 1, 0, 0, 0, 0, 1, 32, len(png), 22)
     (directory / "app.ico").write_bytes(header + png)
-    (directory / "portable.nsi").write_text(LAUNCHER, encoding="utf-8-sig")
+    (directory / "portable.nsi").write_text(render_launcher(payload), encoding="utf-8-sig")
 
 
 def main():
