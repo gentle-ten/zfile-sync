@@ -13,9 +13,11 @@ from zipfile import ZIP_DEFLATED, BadZipFile, ZipFile
 
 from zfile_sync.core.checksum import sha256_file
 from zfile_sync.core.errors import SyncError
-from zfile_sync.core.paths import mac_credentials_dir
+from zfile_sync.core.paths import device_id_path, mac_credentials_dir
 from zfile_sync.core.projects import check_folder_names, validate_project
-from zfile_sync.transfer.common import download_verified, find_file, publish_manifest, write_manifest
+from zfile_sync.transfer.common import (
+    check_sender, download_verified, find_file, local_device_id, publish_manifest, write_manifest,
+)
 
 
 MANIFEST_FORMAT = "zfile-folder-sync-v1"
@@ -52,14 +54,19 @@ def _is_link(path):
     )
 
 
-def _check_credentials_path(directory):
+def _check_private_paths(directory):
+    """普通文件夹不能上传或覆盖本机凭据和设备标识。"""
+    root = directory.resolve()
     # 选择配置目录或其上级时，不能上传本机密码，也不能让远端包覆盖它们。
     if sys.platform == "darwin":
         # macOS 常用卷不区分大小写，resolve() 仍可能保留用户输入的大小写。
         private = Path(str(mac_credentials_dir().resolve()).casefold())
-        root = Path(str(directory.resolve()).casefold())
+        root = Path(str(root).casefold())
         if private.is_relative_to(root) or root.is_relative_to(private):
             raise SyncError("所选文件夹与本机凭据目录重叠，请选择其他文件夹。")
+    elif device_id_path().resolve().is_relative_to(root):
+        # Mac 的标识与 private 目录同级，已由上面的重叠检查保护。
+        raise SyncError("所选文件夹包含本机设备标识路径，请选择其他文件夹。")
 
 
 def check_folder_tree(directory):
@@ -67,7 +74,7 @@ def check_folder_tree(directory):
     directory = Path(directory)
     check_folder_names(directory.parts)
     try:
-        _check_credentials_path(directory)
+        _check_private_paths(directory)
         for root, dirnames, filenames in os.walk(directory, onerror=_raise_walk_error):
             check_folder_names(chain(dirnames, filenames))
             if os.name == "nt":
@@ -85,7 +92,7 @@ def create_archive(directory, path):
             raise SyncError("上传目录是链接，请核对本地文件夹后重新添加项目。")
         directory = directory.resolve()
         check_folder_names(directory.parts)
-        _check_credentials_path(directory)
+        _check_private_paths(directory)
         archive_path = Path(path).resolve()
         with ZipFile(path, "w", ZIP_DEFLATED) as archive:
             for root, dirnames, filenames in os.walk(directory, onerror=_raise_walk_error):
@@ -149,7 +156,7 @@ def upload(zfile, path, project, side, *, directory=None, progress=print):
     name, manifest_name = archive_names(project)
     manifest_path = path.with_name("sync-manifest.json")
     manifest = {
-        "format": MANIFEST_FORMAT, "project": project, "side": side,
+        "format": MANIFEST_FORMAT, "project": project, "side": side, "device_id": local_device_id(),
         "size": path.stat().st_size, "sha256": sha256_file(path), "files": count,
     }
     manifest_size = write_manifest(manifest_path, manifest)
@@ -263,7 +270,7 @@ def extract_archive(archive, directory, *, expected_files=None):
     if directory.exists():
         check_folder_tree(directory)
     else:
-        _check_credentials_path(directory)
+        _check_private_paths(directory)
     directory.parent.mkdir(parents=True, exist_ok=True)
     staging = Path(mkdtemp(prefix=".zfile-folder-sync-", dir=directory.parent))
     try:
@@ -290,7 +297,6 @@ def receive(zfile, path, project, side, *, directory=None, progress=print):
     directory = Path(directory) if directory is not None else None
     if directory is None:
         raise SyncError("请先选择用于接收内容的本地文件夹。")
-    peer = "windows" if side == "mac" else "mac"
     progress("正在查找另一台电脑上传的文件夹包…")
     files = zfile.list_files()
     name, manifest_name = archive_names(project)
@@ -299,11 +305,14 @@ def receive(zfile, path, project, side, *, directory=None, progress=print):
     if manifest_item is None:
         if item is not None:
             raise SyncError("共享包缺少校验说明，请等待发送端上传完成或重新上传。")
-        raise SyncError(f"目录中还没有来自 {peer} 的文件夹包。")
+        if find_file(files, f"{project}.bundle") is not None:
+            raise SyncError(f"找到 Git 包「{project}.bundle」，未找到「{name}」。请核对两端项目类型。")
+        raise SyncError(
+            f"共享目录中未找到「{name}」和「{manifest_name}」。请核对同步名称、共享目录和发送端上传结果。"
+        )
     manifest_path = path.with_name("sync-manifest.json")
     manifest = read_manifest(zfile, manifest_item, manifest_path, project)
-    if manifest["side"] != peer:
-        raise SyncError(f"当前共享包来自本机系统，尚未收到 {peer} 上传的最新包。")
+    check_sender(manifest, side)
     if item is None or item.get("size") != manifest["size"]:
         raise SyncError("共享包尚未发布完整，请等待发送端上传完成后重试。")
     progress(f"正在下载 {name}（{human_size(manifest['size'])}）。")

@@ -26,3 +26,11 @@ def config_path():
 def mac_credentials_dir():
     """凭据和写入中的临时文件共用私有目录，独立于程序和项目设置。"""
     return config_path().parent / "private"
+
+
+def device_id_path():
+    """设备标识随本机用户保留，Windows 避开可能跨电脑漫游的 APPDATA。"""
+    if sys.platform == "win32":
+        local = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
+        return local / "Git Bundle Sync" / "device-id"
+    return config_path().with_name("device-id")

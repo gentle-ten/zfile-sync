@@ -1,9 +1,45 @@
 """Git 包与文件夹包共用的远端查找、校验说明发布和下载核对。"""
 
 import json
+import re
+from uuid import uuid4
 
 from zfile_sync.core.checksum import sha256_file
 from zfile_sync.core.errors import SyncError
+from zfile_sync.core.paths import device_id_path
+
+
+def local_device_id():
+    """首次同步时生成随机标识，多个窗口和后台进程共用，不采集机器名。"""
+    path = device_id_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            # 独占创建，避免并发首次上传时覆盖另一个进程生成的标识。
+            with path.open("x", encoding="ascii") as stream:
+                value = uuid4().hex
+                stream.write(value)
+        except FileExistsError:
+            with path.open("r", encoding="ascii") as stream:
+                value = stream.read(33)
+    except (OSError, UnicodeError):
+        raise SyncError("无法读写本机设备标识，请检查本机配置目录权限后重试。") from None
+    if not re.fullmatch(r"[0-9a-f]{32}", value):
+        raise SyncError("本机设备标识无效，请检查配置目录中的 device-id 文件后重试。")
+    return value
+
+
+def check_sender(manifest, side):
+    """阻止拉回本机上传的包。旧版没有设备标识，只能通过系统区分两端。"""
+    if "device_id" not in manifest:
+        if manifest["side"] == side:
+            raise SyncError("旧版同步包无法区分同系统的两台电脑。请在另一台电脑用新版重新上传。")
+        return
+    sender = manifest["device_id"]
+    if not isinstance(sender, str) or not re.fullmatch(r"[0-9a-f]{32}", sender):
+        raise SyncError("同步包的设备标识无效，请在发送端重新上传。")
+    if sender == local_device_id():
+        raise SyncError("当前同步包由本机上传。请在另一台电脑上传后再拉取。")
 
 
 def find_file(files, name):

@@ -10,7 +10,9 @@ from zfile_sync.core.checksum import sha256_file
 from zfile_sync.core.errors import SyncError
 from zfile_sync.core.projects import validate_project
 from zfile_sync.infra.git import create_bundle, import_bundle
-from zfile_sync.transfer.common import download_verified, find_file, publish_manifest, write_manifest
+from zfile_sync.transfer.common import (
+    check_sender, download_verified, find_file, local_device_id, publish_manifest, write_manifest,
+)
 
 
 MANIFEST_FORMAT = "zfile-git-sync-v1"
@@ -60,7 +62,7 @@ def upload(zfile, path, project, ref, side, *, repository=None, progress=print):
     manifest_path = path.with_name("sync-manifest.json")
     manifest = {
         "format": MANIFEST_FORMAT, "project": project, "ref": ref, "side": side,
-        "size": path.stat().st_size, "sha256": sha256_file(path),
+        "device_id": local_device_id(), "size": path.stat().st_size, "sha256": sha256_file(path),
     }
     manifest_size = write_manifest(manifest_path, manifest)
     progress(f"正在上传提交 {commit[:12]}…")
@@ -73,7 +75,6 @@ def upload(zfile, path, project, ref, side, *, repository=None, progress=print):
 
 def receive(zfile, path, project, ref, side, *, repository=None, progress=print):
     validate_project(project)
-    peer = "windows" if side == "mac" else "mac"
     progress("正在查找另一台电脑上传的代码…")
     files = zfile.list_files()
     name = f"{project}.bundle"
@@ -86,8 +87,9 @@ def receive(zfile, path, project, ref, side, *, repository=None, progress=print)
         manifest = read_manifest(zfile, manifest_item, manifest_path, project)
         if manifest["ref"] != ref:
             raise SyncError("当前共享包属于其他分支。请两端选择同一分支，并由发送端重新上传。")
-        if manifest["side"] != peer:
-            raise SyncError(f"当前共享包来自本机系统，尚未收到 {peer} 上传的最新包。")
+        check_sender(manifest, side)
+        # 用实际发送系统保存对端引用，同系统互传时不能从接收端反推。
+        peer = manifest["side"]
         if item is None or item.get("size") != manifest["size"]:
             raise SyncError("共享包尚未发布完整，请等待发送端上传完成后重试。")
         expected_hash = manifest["sha256"]
@@ -95,6 +97,7 @@ def receive(zfile, path, project, ref, side, *, repository=None, progress=print)
         if item is not None:
             raise SyncError("共享包缺少校验说明，请等待发送端上传完成或重新上传。")
         # 新格式不存在时才读取旧包，避免短文件名正在覆盖时退回陈旧的历史包。
+        peer = "windows" if side == "mac" else "mac"
         prefix = sync_prefix(project, ref, peer)
         pattern = re.compile(re.escape(prefix) + r"[0-9]{20}-([0-9a-f]{64})\.bundle")
         candidates = []
@@ -103,7 +106,11 @@ def receive(zfile, path, project, ref, side, *, repository=None, progress=print)
             if isinstance(candidate, str) and (match := pattern.fullmatch(candidate)):
                 candidates.append((candidate, match[1], candidate_item))
         if not candidates:
-            raise SyncError(f"目录中还没有来自 {peer} 的 {ref} bundle。")
+            if find_file(files, f"{project}.zip") is not None:
+                raise SyncError(f"找到文件夹包「{project}.zip」，未找到「{name}」。请核对两端项目类型。")
+            raise SyncError(
+                f"未找到「{name}」或匹配 {ref} 的旧包。请核对同步名称、共享目录，并在发送端用新版上传。"
+            )
         name, expected_hash, item = max(candidates, key=lambda candidate: candidate[0])
     progress(f"正在下载 {name}。")
     download_verified(
