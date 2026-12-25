@@ -53,7 +53,7 @@ LEGACY_FILES = (
     "desktop_widgets.py", "desktop_sync.py", "desktop_settings.py", "desktop_worker.py",
     "bundle_git.py", "sync_bundle.py", "folder_sync.py", "zfile.py",
 )
-MAC_SOURCE_FILES = ("mac_launcher.c", "build_macos_launcher.py")
+MAC_SOURCE_FILES = ("mac_launcher.c", "build_macos_launcher.py", "mac_portable.c", "pack_macos.py")
 # 原生 Mach-O 魔数；启动器必须是编译出的程序，SDK 与架构由构建脚本负责。
 MACHO_MAGIC = (b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\xca\xfe\xba\xbe", b"\xca\xfe\xba\xbf")
 APP_NAME = "ZFile 代码同步.app"
@@ -146,7 +146,7 @@ def main():
     try:
         collect_files(root)
         print(f"共用运行文件夹校验通过：{root}")
-        print("Mac 双击 ZFile 代码同步.app。Windows 单文件版请另用 pack_windows.py 构建，本次只校验源码版。")
+        print("本次只校验源码版。在 Mac 上双击「一键打包.command」可生成两个系统的独立应用。")
         return 0
     except (OSError, ValueError, SyntaxError) as error:
         print(f"运行目录校验失败：{error}", file=sys.stderr)

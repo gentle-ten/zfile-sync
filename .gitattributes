@@ -1,0 +1,4 @@
+# 两个平台的启动脚本按目标系统检出，避免受本机 core.autocrlf 设置影响。
+*.cmd text eol=crlf
+*.command text eol=lf
+*.sh text eol=lf

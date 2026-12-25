@@ -19,8 +19,8 @@
 - 根目录 `sync_app.py`、`upload.py`、`import.py` 只是启动入口。两个原生启动器和诊断脚本按根目录 `sync_app.py` 定位程序，不要把实现搬回根目录，也不要改入口文件名。
 - 新增或移动包内模块时同步更新 `build_packages.py` 的 `PACKAGE_FILES`；检查脚本会拒绝未登记的包内文件和平铺旧模块。
 - 后台同步子进程按 `zfile_sync/services/worker.py` 启动（窗口侧进程管理在 `services/worker_process.py`，事件名常量在 `services/protocol.py`），并通过 `PYTHONPATH` 指向工程根目录；窗口事件协议保持不变。
-- 只维护当前这一个完整文件夹，Mac／Windows 共用根目录源码。修改后运行 `build_packages.py` 校验文件；旧 `Build Packages` 名称只作兼容检查入口。按需运行 `python3 -B pack_windows.py`，在 `dist/` 生成带时间的 Windows x64 单文件 EXE，保留已有产物。构建缓存和产物不提交。
-- Mac 应用固定读取旁边的根目录源码，不能单独复制 `.app`。Windows 单文件版只复制打包命令输出的 EXE，根目录源码版启动器仍需配套文件。
+- 只维护当前这一个完整文件夹，Mac／Windows 共用根目录源码。修改后运行 `build_packages.py` 校验文件，旧 `Build Packages` 名称只作兼容检查入口。按需在 Mac 上双击 `一键打包.command`，在 `dist/` 生成同一时间戳的 Mac arm64 独立应用和 Windows x64 单文件 EXE。保留已有产物，构建缓存和产物不提交。单独打包及环境准备见 `docs/打包说明.md`。
+- 根目录的 `.app` 和 EXE 是源码版启动器，需保留旁边的源码和运行库。分发时可单独复制 `dist/` 里对应平台的 `.app` 或 EXE。
 - 不在复制到其他电脑的运行副本中单独修复；需要分发的修改先回到本目录。
 - 不把本项目自动同步回最初的业务仓库副本。用户选择的业务仓库仅在明确同步操作中使用。
 

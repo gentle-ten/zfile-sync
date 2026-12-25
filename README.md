@@ -2,22 +2,20 @@
 
 Mac 与 Windows 共用的多项目同步工具。通过共同可访问的 ZFile 目录传递两类项目：Git 仓库上传 `.bundle`，在另一端拉取并导入已提交代码；普通文件夹打包成 `.zip`，另一端拉取后覆盖同名文件，适合来回传资料。
 
-**在这台 Mac 上打包 Windows x64 版**，在项目根目录运行：
+## 一键打包
 
-```sh
-python3 -B pack_windows.py
-```
+在开发用的 Mac 上双击项目根目录的 **[一键打包.command](一键打包.command)**。看到“打包完成”后，从 `dist` 中取出时间戳相同的两个文件。Apple 芯片 Mac 复制 `.app`，Windows x64 复制 `.exe`。两者自带 Python 和 PySide6，旧版本会保留。
 
-只复制命令最后打印的 EXE 到 Windows，双击即可。新文件在 [dist](dist/) 下，文件名带打包日期和时间，保留旧版。首次构建需联网，缓存齐全后可以离线构建。程序自带 Python 和 PySide6，同步 Git 仓库时使用电脑上已有的 Git。
+首次准备环境、单独构建某个版本或排查失败，请看[打包说明](docs/打包说明.md)。
 
 ## 直接使用
 
 | 用途 | 打开什么 |
 | --- | --- |
-| 本机 Mac 使用 | 双击 [ZFile 代码同步.app](<ZFile 代码同步.app>)，直接打开窗口，不弹终端 |
+| Mac 独立版 | 从 `dist` 单独复制 `ZFile 代码同步-macOS-arm64-日期-时间.app`，适用于 Apple 芯片 Mac，macOS 13 及以上 |
+| Mac 源码版 | 双击根目录的 [ZFile 代码同步.app](<ZFile 代码同步.app>)，直接运行当前源码 |
 | Windows 单文件版 | 双击从 `dist` 复制的 `ZFile 代码同步-Windows-x64-日期-时间.exe`，无需手动解压 |
 | Windows 源码版 | 在完整文件夹内双击 [ZFile 代码同步.exe](<ZFile 代码同步.exe>)，此入口不能单独复制 |
-| 重新构建 Windows 单文件版 | 按[开发说明](docs/开发说明.md#构建-windows-单文件版)运行 `pack_windows.py`，生成的 EXE 不进入 Git |
 | 修改后检查文件（开发用） | 运行 `python3 -B build_packages.py`；原 `Build Packages` 双击入口也只校验文件，不再生成 ZIP |
 
 Mac 和 Windows 源码版需要 Python 3.9+，界面库从 `vendor` 加载。普通文件夹项目无需 Git。公共目录无需账号，站点需要验证时在连接设置中填写。
@@ -72,21 +70,26 @@ ZFile 代码同步/
 ├── build_windows_launcher.py    仅在原生启动器修改后重建 EXE
 ├── mac_launcher.c               Mac 原生启动器源码（当前 SDK 构建，嵌入 Python）
 ├── build_macos_launcher.py      仅在 Mac 启动器修改后重建，需 macOS 26+ SDK
+├── 一键打包.command              双击生成 Mac 和 Windows 两个版本
 ├── Build Packages.command       Mac 开发检查入口（保留旧名）
 ├── Build Packages.cmd           Windows 开发检查入口（保留旧名）
 ├── build_packages.py            校验共用文件夹与运行库，不生成副本
+├── pack_macos.py                按需构建 Apple 芯片 Mac 独立版
+├── mac_portable.c               独立版窗口和后台进程的原生入口
 ├── pack_windows.py              按需构建 Windows 单文件版
 ├── sync_app.py                  桌面窗口启动入口（薄壳）
 ├── upload.py、import.py         命令行上传／导入入口（薄壳）
 ├── zfile_sync/                  分层实现：core／infra／transfer／services／ui
 ├── pyproject.toml               工程元数据（Python 3.9+，界面运行库随 vendor 分发）
 └── docs/
+    ├── 打包说明.md
     ├── 使用说明.md
     └── 开发说明.md
 ```
 
 ## 说明文档
 
+- [打包说明](docs/打包说明.md)涵盖一键打包、文件选择、首次环境准备和失败处理。
 - [使用说明](docs/使用说明.md)：启动、添加项目、设置目录、双向同步、配置保存和常见问题。
 - [开发与迭代说明](docs/开发说明.md)：模块职责、修改入口、目录校验及当前验证范围。
 - [AGENTS.md](AGENTS.md)：让后续接手的代码助手先读取的项目约定。
