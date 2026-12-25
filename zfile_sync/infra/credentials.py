@@ -1,13 +1,20 @@
-"""把登录密码、目录密码和会话令牌交给系统凭据库保管，不写入设置文件或日志。"""
+"""登录密码、目录密码和令牌保存在 Mac 私有文件或 Windows 凭据管理器中。"""
 
 import ctypes
 import hashlib
 import json
+import os
+import plistlib
+import re
+import stat
 import sys
 from ctypes import wintypes
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 from zfile_sync.core.connections import connection_location
 from zfile_sync.core.errors import SyncError
+from zfile_sync.core.paths import mac_credentials_dir
 
 
 def _credential_key(kind, *scope):
@@ -19,7 +26,7 @@ def _credential_key(kind, *scope):
 class CredentialStore:
     def __init__(self):
         self._backend = None
-        self._backend_type = {"darwin": _MacKeychain, "win32": _WindowsCredentials}.get(sys.platform)
+        self._backend_type = {"darwin": _MacCredentials, "win32": _WindowsCredentials}.get(sys.platform)
 
     def _get_backend(self):
         if self._backend is None and self._backend_type is not None:
@@ -54,14 +61,17 @@ class CredentialStore:
         username = connection.username.strip()
         if login_password and not username:
             raise SyncError("保存 ZFile 登录密码前，请先填写账号。")
+        updates = {}
         if login_password is not None and username:
             login_key = _credential_key("login", site, username)
             # 同一密码回填保存不影响会话；真正修改或清除密码时不能继续复用旧令牌。
             if not login_password or backend.read(login_key) != login_password:
-                backend.save(_credential_key("token", site, username), "")
-            backend.save(login_key, login_password)
+                updates[_credential_key("token", site, username)] = ""
+            updates[login_key] = login_password
         if folder_password is not None:
-            backend.save(_credential_key("folder", site, storage, folder, username), folder_password)
+            updates[_credential_key("folder", site, storage, folder, username)] = folder_password
+        if updates:
+            backend.save_many(updates)
 
     def read_token(self, connection):
         """按站点与账号读取本机会话，供不同项目及后续同步进程复用。"""
@@ -73,7 +83,7 @@ class CredentialStore:
         return backend.read(_credential_key("token", site, username)) if backend is not None else ""
 
     def save_token(self, connection, token):
-        """令牌仅保存至系统凭据库；空字符串用于清除已失效的会话。"""
+        """令牌仅保存在本机，空字符串用于清除已失效的会话。"""
         if not isinstance(token, str):
             raise SyncError("ZFile 登录令牌格式无效。")
         site, _, _ = connection_location(connection)
@@ -87,75 +97,88 @@ class CredentialStore:
             if token:
                 raise SyncError("当前系统无法缓存 ZFile 登录状态。")
             return
-        backend.save(_credential_key("token", site, username), token)
+        backend.save_many({_credential_key("token", site, username): token})
 
 
-class _MacKeychain:
-    _service = b"Git Bundle Sync"
-    _not_found = -25300
+class _MacCredentials:
+    """只访问当前用户的本地文件。首次为空，不查询或迁移旧钥匙串。"""
 
     def __init__(self):
-        self._security = ctypes.CDLL("/System/Library/Frameworks/Security.framework/Security")
-        self._core = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
-        pointer, count = ctypes.c_void_p, ctypes.c_uint32
-        self._security.SecKeychainFindGenericPassword.argtypes = [
-            pointer, count, ctypes.c_char_p, count, ctypes.c_char_p,
-            ctypes.POINTER(count), ctypes.POINTER(pointer), ctypes.POINTER(pointer),
-        ]
-        self._security.SecKeychainAddGenericPassword.argtypes = [
-            pointer, count, ctypes.c_char_p, count, ctypes.c_char_p, count, pointer, ctypes.POINTER(pointer),
-        ]
-        self._security.SecKeychainItemModifyAttributesAndData.argtypes = [pointer, pointer, count, pointer]
-        self._security.SecKeychainItemFreeContent.argtypes = [pointer, pointer]
-        self._security.SecKeychainItemDelete.argtypes = [pointer]
-        self._core.CFRelease.argtypes = [pointer]
-        self._core.CFRelease.restype = None
-
-    def _search(self, key, count=None, data=None, item=None):
-        return self._security.SecKeychainFindGenericPassword(
-            None, len(self._service), self._service, len(key), key, count, data, item,
-        )
+        self.path = mac_credentials_dir() / "credentials.plist"
 
     @staticmethod
-    def _check(status):
-        if status:
-            raise SyncError(f"macOS 钥匙串操作失败（{status}）。请解锁钥匙串并允许访问。")
+    def _check_private(info):
+        if info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise SyncError("本机凭据权限不安全，请将凭据目录和文件限制为仅当前用户可访问。")
+
+    def _load(self):
+        try:
+            directory = self.path.parent.lstat()
+            if not stat.S_ISDIR(directory.st_mode) or self.path.parent.parent.is_symlink():
+                raise SyncError("本机凭据目录无效，请检查配置目录是否为链接。")
+            self._check_private(directory)
+            # 在已打开的文件上检查权限，避免检查后又跟随被替换的链接。
+            fd = os.open(self.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, "rb") as source:
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    raise SyncError("本机凭据文件无效，请检查文件是否为链接。")
+                self._check_private(info)
+                if source.read(8) != b"bplist00":
+                    raise SyncError("本机凭据文件格式无效，原文件已保留。")
+                source.seek(0)
+                entries = plistlib.load(source, fmt=plistlib.FMT_BINARY)
+        except FileNotFoundError:
+            return {}
+        except OSError:
+            raise SyncError("无法读取本机凭据，请检查文件访问权限。") from None
+        except (plistlib.InvalidFileException, ValueError, TypeError, OverflowError):
+            raise SyncError("本机凭据文件损坏，原文件已保留。") from None
+        if not isinstance(entries, dict) or not all(
+            isinstance(key, str) and re.fullmatch(r"(login|folder|token)/[0-9a-f]{64}", key)
+            and isinstance(value, str) for key, value in entries.items()
+        ):
+            raise SyncError("本机凭据文件格式无效，原文件已保留。")
+        return entries
 
     def read(self, key):
-        count, data = ctypes.c_uint32(), ctypes.c_void_p()
-        status = self._search(key.encode("ascii"), ctypes.byref(count), ctypes.byref(data))
-        if status == self._not_found:
-            return ""
-        self._check(status)
-        try:
-            return ctypes.string_at(data, count.value).decode("utf-8") if count.value else ""
-        except UnicodeError:
-            raise SyncError("macOS 钥匙串中的密码格式无效，请重新保存。") from None
-        finally:
-            self._security.SecKeychainItemFreeContent(None, data)
+        return self._load().get(key, "")
 
-    def save(self, key, password):
-        account = key.encode("ascii")
-        data = password.encode("utf-8")
-        item = ctypes.c_void_p()
-        status = self._search(account, item=ctypes.byref(item))
-        if status == self._not_found:
-            if data:
-                status = self._security.SecKeychainAddGenericPassword(
-                    None, len(self._service), self._service, len(account), account, len(data), data, None,
-                )
-                self._check(status)
-            return
-        self._check(status)
+    def save_many(self, updates):
+        """锁定目录后合并最新内容，避免窗口保存密码与工作进程更新令牌互相覆盖。"""
+        import fcntl
+
+        directory = self.path.parent
+        temporary = None
         try:
-            if data:
-                status = self._security.SecKeychainItemModifyAttributesAndData(item, None, len(data), data)
-            else:
-                status = self._security.SecKeychainItemDelete(item)
-            self._check(status)
-        finally:
-            # 删除的是凭据内容，返回的原生对象引用仍由调用方释放。
-            self._core.CFRelease(item)
+            if directory.parent.is_symlink():
+                raise SyncError("配置目录是链接，无法保存本机凭据。")
+            directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+            lock = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                entries = self._load()
+                if all(entries.get(key, "") == value for key, value in updates.items()):
+                    return
+                for key, value in updates.items():
+                    if value:
+                        entries[key] = value
+                    else:
+                        entries.pop(key, None)
+                # 临时文件创建时即为 0600，整批替换让密码变更与旧令牌清除同时生效。
+                with NamedTemporaryFile(dir=directory, delete=False) as target:
+                    temporary = Path(target.name)
+                    plistlib.dump(entries, target, fmt=plistlib.FMT_BINARY)
+                    target.flush()
+                    os.fsync(target.fileno())
+                os.replace(temporary, self.path)
+                temporary = None
+            finally:
+                os.close(lock)
+                if temporary is not None:
+                    temporary.unlink(missing_ok=True)
+        except OSError:
+            raise SyncError("无法保存本机凭据，请检查配置目录的写入权限。") from None
 
 
 class _WinCredential(ctypes.Structure):
@@ -201,6 +224,10 @@ class _WindowsCredentials:
             raise SyncError("Windows 凭据管理器中的密码格式无效，请重新保存。") from None
         finally:
             self._api.CredFree(result)
+
+    def save_many(self, updates):
+        for key, password in updates.items():
+            self.save(key, password)
 
     def save(self, key, password):
         target = "Git Bundle Sync/" + key

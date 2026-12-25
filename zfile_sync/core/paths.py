@@ -21,3 +21,8 @@ def config_path():
         xdg = Path(os.environ.get("XDG_CONFIG_HOME", ""))
         directory = (xdg if xdg.is_absolute() else Path.home() / ".config") / "git-bundle-sync"
     return directory / "settings.json"
+
+
+def mac_credentials_dir():
+    """凭据和写入中的临时文件共用私有目录，独立于程序和项目设置。"""
+    return config_path().parent / "private"

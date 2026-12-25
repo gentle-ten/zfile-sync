@@ -121,6 +121,8 @@ class SyncApp(QWidget):
         self._status_view = None
         self._name_focusable = None
         self._default_click_widgets = set()
+        self.titlebar_offset = 0
+        self._drag_offset = None
 
         self.fonts = Fonts()
         for name in (
@@ -752,6 +754,32 @@ class SyncApp(QWidget):
         return card
 
     # ------------------------------------------------------------------ 基础交互
+    def mousePressEvent(self, event):
+        self._drag_offset = None
+        if self.titlebar_offset and event.button() == Qt.MouseButton.LeftButton and not self.isFullScreen():
+            # 全尺寸标题栏已被 Qt 内容覆盖。以两列实际布局为界，排除忙碌时禁用的按钮。
+            point = event.position().toPoint()
+            boundary = self.nav_button if point.x() < self.sidebar.width() else self.title_label.parentWidget()
+            if point.y() < boundary.mapTo(self, QPoint()).y() and not isinstance(self.childAt(point), AppButton):
+                if not self.windowHandle().startSystemMove():
+                    self._drag_offset = event.globalPosition().toPoint() - self.pos()
+                event.accept()
+                return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        # 平台不支持原生拖动时用屏幕坐标，避免窗口移动导致局部坐标来回跳动。
+        if self._drag_offset is not None and event.buttons() & Qt.MouseButton.LeftButton:
+            self.move(event.globalPosition().toPoint() - self._drag_offset)
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._drag_offset = None
+        super().mouseReleaseEvent(event)
+
     def eventFilter(self, watched, event):
         if event.type() in (QEvent.Type.MouseButtonRelease, QEvent.Type.MouseButtonPress):
             if watched is self.default_row and event.button() == Qt.MouseButton.LeftButton:

@@ -15,12 +15,12 @@
 - 技术栈：Python 3.9+、随文件夹分发的 PySide6 6.10.1（`vendor/macos`、`vendor/windows`，由 `zfile_sync/ui/runtime.py` 接入）、系统 Git；非界面代码仅使用标准库；Windows 原生启动器只调用系统 Win32 API。
 - Mac 和 Windows 使用根目录同一套 `.py` 源码。Mac 通过 `.app` 启动，本机旧 `.command` 文件是指向该应用的 Finder 快捷方式，不是 Shell 脚本；Windows 默认双击 `ZFile 代码同步.exe`，`Start Git Sync.cmd` 仅作诊断备用。Mac 命令行备用脚本为 `Start Git Sync.sh`。
 - Windows EXE 源码为 `windows_launcher.c`，仅修改原生启动器时使用 `build_windows_launcher.py` 和 Zig 重建。Mac 启动器源码为 `mac_launcher.c`，仅修改它时用 `build_macos_launcher.py` 和系统 clang（macOS 26+ SDK）重建；它把 Python 嵌入本进程，窗口外观才随 macOS 版本更新。日常修改共用 Python 源码后只校验当前文件夹，不需要编译器；Windows 专用运行文件列在 `build_packages.py` 的 `WINDOWS_FILES` 中。
-- 运行实现集中在 `zfile_sync/` 包内，按层划分：`core`（异常、常量、数据模型、连接与项目名规则、设置校验、摘要、工程与配置路径）、`infra`（Git 子进程、ZFile 客户端、系统凭据库）、`transfer`（bundle 与普通文件夹的打包传输及共用远端辅助）、`services`（设置存储、仓库探测、同步编排、后台进程入口与窗口侧管理、事件协议）、`ui`（vendor 运行库接入、Qt 主窗口、矢量图标与自绘控件、调色板、分支浮层、设置弹窗、macOS 窗口外观）。只允许上层依赖下层，`core` 不依赖其他层。
+- 运行实现集中在 `zfile_sync/` 包内，按层划分：`core`（异常、常量、数据模型、连接与项目名规则、设置校验、摘要、工程与配置路径）、`infra`（Git 子进程、ZFile 客户端、本机凭据存储）、`transfer`（bundle 与普通文件夹的打包传输及共用远端辅助）、`services`（设置存储、仓库探测、同步编排、后台进程入口与窗口侧管理、事件协议）、`ui`（vendor 运行库接入、Qt 主窗口、矢量图标与自绘控件、调色板、分支浮层、设置弹窗、macOS 窗口外观）。只允许上层依赖下层，`core` 不依赖其他层。
 - 根目录 `sync_app.py`、`upload.py`、`import.py` 只是启动入口。两个原生启动器和诊断脚本按根目录 `sync_app.py` 定位程序，不要把实现搬回根目录，也不要改入口文件名。
 - 新增或移动包内模块时同步更新 `build_packages.py` 的 `PACKAGE_FILES`；检查脚本会拒绝未登记的包内文件和平铺旧模块。
 - 后台同步子进程按 `zfile_sync/services/worker.py` 启动（窗口侧进程管理在 `services/worker_process.py`，事件名常量在 `services/protocol.py`），并通过 `PYTHONPATH` 指向工程根目录；窗口事件协议保持不变。
-- 只维护当前这一个完整文件夹，Mac／Windows 共用根目录源码，不再生成 `dist/` 或分系统 ZIP。修改后运行 `build_packages.py` 校验文件；旧 `Build Packages` 名称只作兼容检查入口。
-- Mac 应用固定读取旁边的根目录源码，不能单独复制 `.app`；Windows 整体复制本文件夹后双击 EXE。
+- 只维护当前这一个完整文件夹，Mac／Windows 共用根目录源码。修改后运行 `build_packages.py` 校验文件；旧 `Build Packages` 名称只作兼容检查入口。按需运行 `python3 -B pack_windows.py`，在 `dist/` 生成带时间的 Windows x64 单文件 EXE，保留已有产物。构建缓存和产物不提交。
+- Mac 应用固定读取旁边的根目录源码，不能单独复制 `.app`。Windows 单文件版只复制打包命令输出的 EXE，根目录源码版启动器仍需配套文件。
 - 不在复制到其他电脑的运行副本中单独修复；需要分发的修改先回到本目录。
 - 不把本项目自动同步回最初的业务仓库副本。用户选择的业务仓库仅在明确同步操作中使用。
 
@@ -40,8 +40,8 @@
 
 - 继续保存项目列表、最后选中的项目、默认连接和项目覆盖设置。
 - 保持设置文件格式兼容；改变格式前设计迁移，不以空配置替换无法读取的旧文件。
-- 密码保存在 Mac 钥匙串或 Windows 凭据管理器，不写入项目源码、JSON 设置、日志或发布包。
-- 登录 token 同样只保存在本机系统凭据库，按规范化站点与账号隔离，跨项目和重开程序复用；修改／清除登录密码时清除对应 token。复制程序文件夹不携带密码或 token。
+- Mac 上的登录密码、目录密码和 token 保存到用户配置目录下的独立私有文件，不访问、迁移或删除旧钥匙串条目。Windows 继续用凭据管理器。凭据不得进入项目源码、JSON 设置、日志、同步包或发布包。
+- 登录 token 按规范化站点与账号隔离，跨项目和重开程序复用；修改／清除登录密码时清除对应 token。复制程序文件夹不携带密码或 token。
 - 缓存 token 直接用于实际请求，不额外调用验证接口。只在明确的未登录响应后重登一次并重发当前请求，权限不足及目录密码错误不触发重新登录，不重跑整次同步。
 - 工具文件夹可以移动；配置目录和凭据标识不能随工具位置变化而改变。
 - 上传仅包含当前分支的已提交历史。不要自动提交、暂存、强制重置或清理业务仓库。

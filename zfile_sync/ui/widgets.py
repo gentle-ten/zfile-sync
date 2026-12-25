@@ -271,12 +271,12 @@ def button_styles(fonts):
     return {
         "TButton": make_style(
             fill=theme.PANEL, border=theme.BUTTON_BORDER, text=theme.TEXT, hover="#f5f6f9",
-            font=fonts.tool_font, radius=9, height=36, padding=(20, 0),
+            font=fonts.tool_font, radius=9, height=36, padding=20,
             disabled_fill="#eeecf5", disabled_border="#e9e5f0", disabled_text="#a6a1b4",
         ),
         "Save": make_style(
             fill=theme.GRADIENT, border="#5747de", text="#ffffff", hover=theme.GRADIENT_HOVER,
-            font=fonts.tool_font, radius=9, height=36, padding=(22, 0),
+            font=fonts.tool_font, radius=9, height=36, padding=22,
             disabled_fill="#dcd9ea", disabled_border="#dcd9ea", disabled_text="#9a95ab",
             focus_border="#302581",
         ),

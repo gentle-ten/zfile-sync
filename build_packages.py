@@ -146,7 +146,7 @@ def main():
     try:
         collect_files(root)
         print(f"共用运行文件夹校验通过：{root}")
-        print("Mac 双击 ZFile 代码同步.app；Windows 整体复制文件夹后双击 ZFile 代码同步.exe。")
+        print("Mac 双击 ZFile 代码同步.app。Windows 单文件版请另用 pack_windows.py 构建，本次只校验源码版。")
         return 0
     except (OSError, ValueError, SyntaxError) as error:
         print(f"运行目录校验失败：{error}", file=sys.stderr)

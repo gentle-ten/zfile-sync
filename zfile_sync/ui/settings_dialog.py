@@ -70,7 +70,7 @@ def show_settings(app, project=None, *, focus_field=None):
     try:
         saved_login, saved_folder = app.credential_store.read(connection)
     except (SyncError, OSError, ValueError) as error:
-        credential_error = f"无法读取已保存的密码，请检查系统凭据库或重新输入。{error}"
+        credential_error = f"无法读取已保存的密码。{error}"
     dialog_width = 586
     styles = button_styles(app.fonts)
 
@@ -148,7 +148,8 @@ def show_settings(app, project=None, *, focus_field=None):
         inherit_row.addStretch(1)
         layout.addLayout(inherit_row)
 
-    card, layout = add_card("连接", "站点地址、存储源与共享目录")
+    local_tip = "密码和令牌以明文保存在本机" if sys.platform == "darwin" else ""
+    card, layout = add_card("连接", local_tip if project and local_tip else "站点地址、存储源与共享目录")
     layout.addLayout(_label_row(
         card, "站点地址", font=app.field_label_font, hint_font=app.brand_sub_font,
     ))
@@ -255,10 +256,10 @@ def show_settings(app, project=None, *, focus_field=None):
         remove_button.clicked.connect(lambda: app.remove_project(project.path, parent=dialog))
         footer_row.addWidget(remove_button)
     else:
-        store_tip = "密码仅保存在本机钥匙串" if sys.platform == "darwin" else "密码仅保存在系统凭据管理器"
-        footer_row.addWidget(IconWidget(13, "lock", "#858898", parent=footer))
+        store_tip = local_tip or "密码仅保存在系统凭据管理器"
+        footer_row.addWidget(IconWidget(13, "info" if local_tip else "lock", "#626679", parent=footer))
         footer_row.addSpacing(6)
-        footer_row.addWidget(plain_label(store_tip, app.brand_sub_font, "#858898", footer))
+        footer_row.addWidget(plain_label(store_tip, app.brand_sub_font, "#626679", footer))
     footer_row.addStretch(1)
     cancel_button = AppButton("取消", styles["TButton"], footer)
     cancel_button.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
@@ -376,7 +377,7 @@ def show_settings(app, project=None, *, focus_field=None):
         app.settings = candidate
         app.render_project_list()
         app.refresh_project()
-        # 只有项目设置有效并已落盘时，才更新系统凭据。留空不动对应的旧凭据。
+        # 只有项目设置有效并已落盘时，才更新本机凭据。留空不动对应的旧凭据。
         if custom is not None:
             login_update = login_password or None
             folder_update = "" if clear_item.isChecked() else (folder_password or None)

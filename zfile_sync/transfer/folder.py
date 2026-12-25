@@ -5,6 +5,7 @@ import os
 import re
 import shutil
 import stat
+import sys
 from itertools import chain
 from pathlib import Path, PureWindowsPath
 from tempfile import TemporaryDirectory, mkdtemp
@@ -12,6 +13,7 @@ from zipfile import ZIP_DEFLATED, BadZipFile, ZipFile
 
 from zfile_sync.core.checksum import sha256_file
 from zfile_sync.core.errors import SyncError
+from zfile_sync.core.paths import mac_credentials_dir
 from zfile_sync.core.projects import check_folder_names, validate_project
 from zfile_sync.transfer.common import download_verified, find_file, publish_manifest, write_manifest
 
@@ -50,11 +52,22 @@ def _is_link(path):
     )
 
 
+def _check_credentials_path(directory):
+    # 选择配置目录或其上级时，不能上传本机密码，也不能让远端包覆盖它们。
+    if sys.platform == "darwin":
+        # macOS 常用卷不区分大小写，resolve() 仍可能保留用户输入的大小写。
+        private = Path(str(mac_credentials_dir().resolve()).casefold())
+        root = Path(str(directory.resolve()).casefold())
+        if private.is_relative_to(root) or root.is_relative_to(private):
+            raise SyncError("所选文件夹与本机凭据目录重叠，请选择其他文件夹。")
+
+
 def check_folder_tree(directory):
     """在后台排查嵌套仓库，不进入链接指向的其他目录。"""
     directory = Path(directory)
     check_folder_names(directory.parts)
     try:
+        _check_credentials_path(directory)
         for root, dirnames, filenames in os.walk(directory, onerror=_raise_walk_error):
             check_folder_names(chain(dirnames, filenames))
             if os.name == "nt":
@@ -72,6 +85,7 @@ def create_archive(directory, path):
             raise SyncError("上传目录是链接，请核对本地文件夹后重新添加项目。")
         directory = directory.resolve()
         check_folder_names(directory.parts)
+        _check_credentials_path(directory)
         archive_path = Path(path).resolve()
         with ZipFile(path, "w", ZIP_DEFLATED) as archive:
             for root, dirnames, filenames in os.walk(directory, onerror=_raise_walk_error):
@@ -248,6 +262,8 @@ def extract_archive(archive, directory, *, expected_files=None):
     # 下载期间本地目录可能已经变化，覆盖前复核，旧版上传的包也要逐项检查。
     if directory.exists():
         check_folder_tree(directory)
+    else:
+        _check_credentials_path(directory)
     directory.parent.mkdir(parents=True, exist_ok=True)
     staging = Path(mkdtemp(prefix=".zfile-folder-sync-", dir=directory.parent))
     try:

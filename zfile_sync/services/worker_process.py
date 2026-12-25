@@ -36,8 +36,9 @@ class SyncWorker:
         try:
             # 同目录的 worker.py 是子进程入口；本模块只负责窗口侧的进程管理。
             worker_entry = Path(__file__).resolve().with_name("worker.py")
+            # Windows 内置 Python 的 ._pth 会忽略 PYTHONIOENCODING，管道仍须按 UTF-8 收发中文。
             self.process = subprocess.Popen(
-                [sys.executable, "-B", str(worker_entry)],
+                [sys.executable, "-B", "-X", "utf8", str(worker_entry)],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                 text=True, encoding="utf-8", env=env,
                 start_new_session=os.name != "nt",
